@@ -8,6 +8,9 @@ use tauri::{AppHandle, Emitter, Manager, State, Window};
 use tokio::sync::{mpsc, Mutex};
 
 mod dialog;
+mod popup;
+mod popup_settings;
+mod signals;
 
 use deepnode_core::conflict::policy::ConflictPolicy;
 use deepnode_core::engine::config::{TransferConfig, TransferMode, VerifyMode};
@@ -49,10 +52,35 @@ pub struct LaunchArgs {
     pub auto_start: bool,
     pub conflict_policy: Option<String>,
     pub on_finish: Option<String>,
-    /// Physical screen point where the popup's top-left corner goes (`--pos x,y`); the shell
+    /// Physical screen point where the window's top-left corner goes (`--pos x,y`); the shell
     /// extension passes the cursor position captured at drop/paste time, like TeraCopy.
     #[serde(default)]
     pub popup_anchor: Option<(i32, i32)>,
+    /// The user picked DeepNode Copy for this job in the choice window (`--chosen`).
+    #[serde(default)]
+    pub chosen: bool,
+    /// Temporary list files the sources were read from; see `consume_list_files`.
+    #[serde(skip)]
+    pub list_files: Vec<PathBuf>,
+}
+
+impl LaunchArgs {
+    /// To be called by the process that takes on the request. One that only passes its command
+    /// line on must leave the lists for the receiver.
+    fn consume_list_files(&mut self) {
+        for list in self.list_files.drain(..) {
+            let _ = std::fs::remove_file(list);
+        }
+    }
+}
+
+/// A copy or move for the web UI's queue, which runs it with the user's settings.
+#[derive(serde::Serialize, Clone, Debug)]
+struct WaitingJob {
+    sources: Vec<String>,
+    destination: String,
+    mode: String,
+    conflict_policy: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -75,15 +103,19 @@ pub struct AppState {
     pub last_config: Arc<Mutex<Option<TransferConfig>>>,
     /// Directory work of the last transfer, so a retried move can still remove emptied folders.
     pub last_folders: Arc<Mutex<FolderPlan>>,
-    /// Jobs the UI still has to run (queued, awaiting a choice, or running in Explorer). The
-    /// "when finished" action waits for the last one.
+    /// Jobs queued in the UI. The "when finished" action waits for the last one.
     pub pending_jobs: Arc<std::sync::atomic::AtomicUsize>,
-    /// Explorer copies started from the popup that are still running inside this process.
-    pub explorer_ops: Arc<std::sync::atomic::AtomicUsize>,
-    /// Set while the app shuts down. Requests arriving then are parked in `deferred_args` and
-    /// handed to a fresh process, so a paste at that moment is not lost.
+    /// Jobs the UI has not fetched yet: it may still be loading, or already be closing.
+    waiting_jobs: Arc<std::sync::Mutex<Vec<WaitingJob>>>,
+    /// Raised while a new job would have to queue, for choice windows open in other processes.
+    transfer_signal: Arc<std::sync::Mutex<Option<signals::Signal>>>,
+    /// Set while the app shuts down. `received_args` are then left for a fresh process.
     pub closing: Arc<AtomicBool>,
-    pub deferred_args: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    /// Requests of other processes that were confirmed to them but not handled yet.
+    received_args: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    /// Held while a request is confirmed. False once this process can take no more: the sender
+    /// then gets no confirmation and starts its job itself.
+    accepts_requests: Arc<tokio::sync::Mutex<bool>>,
     pub db: Arc<Mutex<Option<Database>>>,
     pub conflict_sender: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<ConflictResolutionChoice>>>>,
     pub transfer_state: Arc<tokio::sync::Mutex<CurrentTransferState>>,
@@ -156,6 +188,8 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
     let mut conflict_policy = None;
     let mut on_finish = None;
     let mut popup_anchor = None;
+    let mut chosen = false;
+    let mut list_files = Vec::new();
 
     if args.len() > 1 {
         let first = clean_path_str(&args[1]).to_lowercase();
@@ -187,6 +221,8 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
 
             if arg.eq_ignore_ascii_case("--popup") || arg.eq_ignore_ascii_case("-p") {
                 is_popup = true;
+            } else if arg.eq_ignore_ascii_case("--chosen") {
+                chosen = true;
             } else if arg.eq_ignore_ascii_case("--silent") || arg.eq_ignore_ascii_case("--background") || arg.eq_ignore_ascii_case("-b") {
                 is_silent = true;
             } else if arg.eq_ignore_ascii_case("--pos") && r_idx + 1 < recombined.len() {
@@ -217,7 +253,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
                                 StarPathResolution::FileList(items_from_list) => {
                                     sources.extend(items_from_list);
                                     if is_deepnode_temp_list(&path) {
-                                        let _ = std::fs::remove_file(&path);
+                                        list_files.push(path);
                                     }
                                 }
                                 StarPathResolution::SingleSource(p) => {
@@ -255,7 +291,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
                     StarPathResolution::FileList(items_from_list) => {
                         sources.extend(items_from_list);
                         if is_deepnode_temp_list(&path) {
-                            let _ = std::fs::remove_file(&path);
+                            list_files.push(path);
                         }
                     }
                     StarPathResolution::SingleSource(p) => {
@@ -300,7 +336,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
 
     // If destination is specified (e.g. via --target from Explorer context menu) but sources is empty,
     // automatically read the copied file list from Windows Clipboard!
-    if destination.is_some() && sources.is_empty() {
+    if destination.is_some() && sources.is_empty() && !chosen {
         #[cfg(target_os = "windows")]
         {
             let (clip_files, clip_is_move) = get_clipboard_hdrop_info();
@@ -314,7 +350,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
         }
     }
 
-    if destination.is_some() && !sources.is_empty() && !is_popup && (mode == "copy" || mode == "move") {
+    if destination.is_some() && !sources.is_empty() && !is_popup && !chosen && (mode == "copy" || mode == "move") {
         auto_start = true;
     }
 
@@ -328,6 +364,8 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
         conflict_policy,
         on_finish,
         popup_anchor,
+        chosen,
+        list_files,
     }
 }
 
@@ -709,62 +747,26 @@ fn force_window_to_foreground(window: &tauri::WebviewWindow) {
     }
 }
 
-/// Logical size of the copy/paste choice popup.
-const POPUP_SIZE: (f64, f64) = (480.0, 220.0);
+/// Logical size of the compact transfer window.
+const COMPACT_SIZE: (f64, f64) = (580.0, 190.0);
 
 #[cfg(target_os = "windows")]
-/// Sizes the choice popup and places it like TeraCopy's "Paste Window": the visible window's
-/// top-left corner sits at `anchor` (the cursor position the shell extension captured at
-/// drop/paste time) or at the current cursor, on the monitor under that point, shifted — not
-/// flipped — to stay inside that monitor's work area (taskbar excluded).
-/// Must run on the main thread so the size change is applied before the window is measured.
-fn place_popup_window(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
+/// Opens the compact window where the choice window was, so the answer seems to turn into the
+/// transfer. Must run on the main thread so the size change is applied before measuring.
+fn place_compact_window(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
     let Ok(hwnd_raw) = window.hwnd() else { return };
     let hwnd = HWND(hwnd_raw.0 as *mut _);
-
-    let pt = match anchor {
-        Some((x, y)) => POINT { x, y },
-        None => {
-            let mut p = POINT::default();
-            if unsafe { GetCursorPos(&mut p) }.is_err() {
-                return;
-            }
-            p
-        }
-    };
-
-    // Resolve the target monitor first: a window that has not been shown yet reports a
-    // scale factor of 1.0, so Tauri's Logical size lands as physical pixels and the popup
-    // opens smaller on scaled displays. Size in physical pixels for the target DPI instead.
-    let (target_dpi, work) = unsafe {
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
-        }
-        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        (dpi_x.max(96), info.rcWork)
-    };
-
-    let client_w = (POPUP_SIZE.0 * target_dpi as f64 / 96.0).round() as i32;
-    let client_h = (POPUP_SIZE.1 * target_dpi as f64 / 96.0).round() as i32;
-
-    let (mut x, mut y) = (pt.x.max(work.left), pt.y.max(work.top));
-    if x + client_w > work.right {
-        x = (work.right - client_w).max(work.left);
-    }
-    if y + client_h > work.bottom {
-        y = (work.bottom - client_h).max(work.top);
-    }
+    // In physical pixels: a window that has not been shown yet reports a scale factor of 1.0, so
+    // Tauri's Logical size would come out too small on scaled displays.
+    let Some(target) = popup::target_rect(anchor, COMPACT_SIZE) else { return };
+    let (x, y) = (target.left, target.top);
+    let (client_w, client_h) = (target.right - target.left, target.bottom - target.top);
 
     // Move first so Windows assigns the target monitor's DPI, then set the exact physical
     // size synchronously. The second pass covers a WM_DPICHANGED resize triggered by the move.
@@ -803,78 +805,82 @@ fn place_popup_window(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>)
     }
 }
 
-#[cfg(target_os = "windows")]
-fn trigger_explorer_popup(app: AppHandle, sources: Vec<String>, destination: String, anchor: Option<(i32, i32)>, mode: String) {
-    if sources.is_empty() {
-        return;
-    }
-
-    let dest_final = if destination.is_empty() {
-        std::env::var("USERPROFILE").ok().map(|p| PathBuf::from(p).join("Desktop").to_string_lossy().to_string()).unwrap_or_default()
-    } else {
-        destination
-    };
-
-    log_engine(&format!(
-        "Explorer interceptor triggered! Sources: {:?}, Destination: {}",
-        sources, dest_final
-    ));
-
-    let app_clone = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(window) = app_clone.get_webview_window("main") {
-            let _ = window.unmaximize();
-            place_popup_window(&window, anchor);
-            let _ = window.set_always_on_top(true);
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-            force_window_to_foreground(&window);
-
-            #[derive(serde::Serialize, Clone)]
-            struct PastePopupPayload {
-                sources: Vec<String>,
-                destination: String,
-                mode: String,
-            }
-            let payload = PastePopupPayload {
-                sources,
-                destination: dest_final,
-                mode,
-            };
-            let _ = window.emit("open_copy_paste_modal", payload);
-        }
-    });
+/// Leaves a job for the web UI, which fetches it with `take_waiting_jobs` once it is ready.
+fn hand_job_to_ui(app: &AppHandle, state: &AppState, job: WaitingJob) {
+    state.waiting_jobs.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+    let _ = app.emit("jobs_waiting", ());
 }
 
+#[tauri::command]
+fn take_waiting_jobs(state: State<'_, AppState>) -> Vec<WaitingJob> {
+    if state.closing.load(Ordering::SeqCst) {
+        return Vec::new(); // `shut_down` passes them to a fresh process
+    }
+    let mut waiting = state.waiting_jobs.lock().unwrap_or_else(|e| e.into_inner());
+    // Counted here already, so the jobs are never missing until the UI reports its own count.
+    state.pending_jobs.fetch_add(waiting.len(), Ordering::SeqCst);
+    std::mem::take(&mut *waiting)
+}
+
+/// The UI tells whether a job added now would have to wait.
+#[tauri::command]
+fn set_transfer_active(state: State<'_, AppState>, active: bool) {
+    let mut signal = state.transfer_signal.lock().unwrap_or_else(|e| e.into_inner());
+    if active != signal.is_some() {
+        *signal = active.then(|| signals::Signal::raise(signals::TRANSFER_ACTIVE)).flatten();
+    }
+}
+
+/// Stores the language for the choice window and returns the settings it shares with the UI.
+#[tauri::command]
+fn sync_popup_settings(
+    language: String,
+    remember: bool,
+    last_choice: Option<popup_settings::Choice>,
+) -> Result<popup_settings::PopupSettings, String> {
+    popup_settings::update(&popup_settings::path(), |s| s.sync_with_web_ui(language, remember, last_choice))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_popup_remember(remember: bool) -> Result<(), String> {
+    popup_settings::update(&popup_settings::path(), |s| s.remember = remember)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The name changes with the protocol: a build that does not confirm requests is never asked.
+#[cfg(target_os = "windows")]
+const IPC_PIPE: &str = r"\\.\pipe\deepnode_copy_ipc_v2";
+#[cfg(target_os = "windows")]
+const IPC_CONFIRMED: u8 = b'1';
+
+/// True once the primary instance has confirmed that it takes care of the request.
 #[cfg(target_os = "windows")]
 fn try_send_args_to_existing_instance(args: &[String]) -> bool {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use windows::Win32::System::Pipes::WaitNamedPipeW;
-    use windows::core::PCWSTR;
-
-    let pipe_path = r"\\.\pipe\deepnode_copy_ipc";
-    let wide_pipe: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    use windows::core::HSTRING;
 
     // Check if pipe exists or wait briefly (300ms)
-    let pipe_ready = unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 300).as_bool() };
-    if !pipe_ready {
+    if !unsafe { WaitNamedPipeW(&HSTRING::from(IPC_PIPE), 300).as_bool() } {
         return false;
     }
-
-    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(pipe_path) {
-        // We were started by Explorer and hold foreground rights; pass them to the primary
-        // instance so it can bring its popup to the front.
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
-        }
-        if let Ok(json) = serde_json::to_string(args) {
-            if writeln!(file, "{}", json).is_ok() && file.flush().is_ok() {
-                return true;
-            }
-        }
+    let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(IPC_PIPE) else { return false };
+    // We were started by Explorer and hold foreground rights; pass them to the primary
+    // instance so it can bring its popup to the front.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
     }
-    false
+    let Ok(json) = serde_json::to_string(args) else { return false };
+    // Reading a pipe has no timeout of its own, and a stuck primary must not block this process.
+    let (confirmed, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reply = [0u8; 1];
+        let ok = writeln!(pipe, "{}", json).is_ok() && pipe.read_exact(&mut reply).is_ok() && reply[0] == IPC_CONFIRMED;
+        let _ = confirmed.send(ok);
+    });
+    answer.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
 }
 
 fn trigger_native_transfer(
@@ -1006,37 +1012,50 @@ fn trigger_native_transfer(
 }
 
 #[cfg(target_os = "windows")]
-fn handle_forwarded_cli_args(app: &AppHandle, state: &Arc<AppState>, args: &[String]) {
+fn handle_received_args(app: &AppHandle, state: &Arc<AppState>) {
     if state.closing.load(Ordering::SeqCst) {
-        log_engine("handle_forwarded_cli_args: app is closing, request deferred");
-        state.deferred_args.lock().unwrap_or_else(|e| e.into_inner()).push(args.to_vec());
-        return;
+        log_engine("handle_received_args: app is closing, request deferred");
+        return; // `shut_down` passes them on
     }
+    let received = std::mem::take(&mut *state.received_args.lock().unwrap_or_else(|e| e.into_inner()));
+    for args in received {
+        handle_forwarded_cli_args(app, state, &args);
+    }
+}
 
-    let launch_args = parse_cli_args(args);
+#[cfg(target_os = "windows")]
+fn handle_forwarded_cli_args(app: &AppHandle, state: &Arc<AppState>, args: &[String]) {
+    let mut launch_args = parse_cli_args(args);
+    launch_args.consume_list_files();
+    // "scanning" precedes the worker and can take a while for large folders.
+    let busy = state.is_worker_running.load(Ordering::SeqCst)
+        || state
+            .transfer_state
+            .try_lock()
+            .map(|cur| matches!(cur.status.as_str(), "scanning" | "transferring" | "paused"))
+            .unwrap_or(true);
 
-    if launch_args.is_popup && !launch_args.sources.is_empty() {
-        let dest = launch_args.destination.unwrap_or_default();
-        trigger_explorer_popup(app.clone(), launch_args.sources, dest, launch_args.popup_anchor, launch_args.mode);
+    if launch_args.chosen && launch_args.destination.is_some() && !launch_args.sources.is_empty() {
+        if let Some(win) = app.get_webview_window("main") {
+            if !busy {
+                let _ = win.unmaximize();
+                place_compact_window(&win, launch_args.popup_anchor);
+            }
+            let _ = win.show();
+            let _ = win.unminimize();
+            force_window_to_foreground(&win);
+        }
+        hand_job_to_ui(app, state, WaitingJob {
+            sources: launch_args.sources,
+            destination: launch_args.destination.unwrap(),
+            mode: launch_args.mode,
+            conflict_policy: launch_args.conflict_policy,
+        });
     } else if launch_args.auto_start && launch_args.destination.is_some() && !launch_args.sources.is_empty() {
         let dest = launch_args.destination.unwrap();
-        // "scanning" precedes the worker and can take a while for large folders.
-        let busy = state.is_worker_running.load(Ordering::SeqCst)
-            || state
-                .transfer_state
-                .try_lock()
-                .map(|cur| matches!(cur.status.as_str(), "scanning" | "transferring" | "paused"))
-                .unwrap_or(true);
         if busy {
             log_engine("handle_forwarded_cli_args: transfer active, handing the job to the queue");
-            #[derive(serde::Serialize, Clone)]
-            struct QueuedJobPayload {
-                sources: Vec<String>,
-                destination: String,
-                mode: String,
-                conflict_policy: Option<String>,
-            }
-            let _ = app.emit("enqueue_job", QueuedJobPayload {
+            hand_job_to_ui(app, state, WaitingJob {
                 sources: launch_args.sources,
                 destination: dest,
                 mode: launch_args.mode,
@@ -1096,17 +1115,16 @@ fn handle_forwarded_cli_args(app: &AppHandle, state: &Arc<AppState>, args: &[Str
 #[cfg(target_os = "windows")]
 fn start_ipc_pipe_server(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let pipe_name = r"\\.\pipe\deepnode_copy_ipc";
         let mut first = true;
 
         loop {
             let server_res = ServerOptions::new()
                 .first_pipe_instance(first)
                 .reject_remote_clients(true)
-                .create(pipe_name);
+                .create(IPC_PIPE);
 
             let server = match server_res {
                 Ok(s) => {
@@ -1166,11 +1184,17 @@ fn start_ipc_pipe_server(app: AppHandle, state: Arc<AppState>) {
             if let Ok(text) = std::str::from_utf8(&buf) {
                 if let Ok(forwarded_args) = serde_json::from_str::<Vec<String>>(text.trim()) {
                     log_engine(&format!("IPC Named Pipe received arguments from secondary instance: {:?}", forwarded_args));
-                    let app_clone = app.clone();
-                    let state_clone = Arc::clone(&state);
-                    let _ = app.run_on_main_thread(move || {
-                        handle_forwarded_cli_args(&app_clone, &state_clone, &forwarded_args);
-                    });
+                    let accepts = state.accepts_requests.lock().await;
+                    if !*accepts {
+                        continue; // no confirmation: the sender becomes the next primary instance
+                    }
+                    state.received_args.lock().unwrap_or_else(|e| e.into_inner()).push(forwarded_args);
+                    let _ = server.write_all(&[IPC_CONFIRMED]).await;
+                    // The sender hangs up when it has read the answer; exiting earlier could lose it.
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), server.read(&mut chunk)).await;
+                    drop(accepts);
+                    let (app_clone, state_clone) = (app.clone(), Arc::clone(&state));
+                    let _ = app.run_on_main_thread(move || handle_received_args(&app_clone, &state_clone));
                 }
             }
         }
@@ -1183,105 +1207,13 @@ fn set_pending_jobs(state: State<'_, AppState>, count: usize) {
     state.pending_jobs.store(count, Ordering::SeqCst);
 }
 
-/// SHFileOperationW blocks until Explorer's copy is done, so it gets its own thread; the window
-/// may be showing another transfer meanwhile.
-#[tauri::command]
-async fn explorer_copy(
-    state: State<'_, AppState>,
-    sources: Vec<String>,
-    destination: String,
-    mode: Option<String>,
-) -> Result<(), String> {
-    let running = Arc::clone(&state.explorer_ops);
-    running.fetch_add(1, Ordering::SeqCst);
-    let result = tokio::task::spawn_blocking(move || explorer_copy_blocking(sources, destination, mode))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-    running.fetch_sub(1, Ordering::SeqCst);
-    result
-}
-
-fn explorer_copy_blocking(sources: Vec<String>, destination: String, mode: Option<String>) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::{BOOL, HWND};
-        use windows::Win32::UI::Shell::{
-            SHFileOperationW, SHFILEOPSTRUCTW, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FO_COPY, FO_MOVE,
-        };
-        use windows::core::PCWSTR;
-
-        if sources.is_empty() || destination.is_empty() {
-            return Err("Kaynak dosyalar veya hedef klasör belirtilmedi.".to_string());
-        }
-
-        let move_files = mode.as_deref() == Some("move");
-        struct ComGuard(bool);
-        impl Drop for ComGuard {
-            fn drop(&mut self) {
-                if self.0 {
-                    unsafe { windows::Win32::System::Com::CoUninitialize() };
-                }
-            }
-        }
-        let _com = ComGuard(unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            )
-            .is_ok()
-        });
-
-        // Selected explicitly by the user: keep the CopyHook extension from intercepting
-        // this operation again and reopening the popup.
-        let _suppression = deepnode_core::shell_suppress::CopyHookSuppression::activate();
-
-        let mut from_wide: Vec<u16> = Vec::new();
-        for src in &sources {
-            from_wide.extend(src.encode_utf16());
-            from_wide.push(0);
-        }
-        from_wide.push(0); // Double null-terminator
-
-        let mut to_wide: Vec<u16> = destination.encode_utf16().collect();
-        to_wide.push(0);
-        to_wide.push(0); // Double null-terminator
-
-        unsafe {
-            let mut op = SHFILEOPSTRUCTW {
-                hwnd: HWND::default(),
-                wFunc: if move_files { FO_MOVE } else { FO_COPY },
-                pFrom: PCWSTR(from_wide.as_ptr()),
-                pTo: PCWSTR(to_wide.as_ptr()),
-                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR).0 as u16,
-                fAnyOperationsAborted: BOOL(0),
-                hNameMappings: std::ptr::null_mut(),
-                lpszProgressTitle: PCWSTR::null(),
-            };
-            let res = SHFileOperationW(&mut op);
-            if res != 0 {
-                let action = if move_files { "taşıma" } else { "kopyalama" };
-                return Err(format!("Windows Gezgini {} hatası kodu: {}", action, res));
-            }
-            if op.fAnyOperationsAborted.as_bool() {
-                return Err("Windows Gezgini işlemi iptal edildi".to_string());
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (sources, destination, mode);
-        Ok(())
-    }
-}
-
 #[tauri::command]
 async fn app_ready_to_show(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
     log_engine("app_ready_to_show invoked from frontend");
-    let (is_popup, auto_start, anchor, is_silent) = {
+    let (chosen, auto_start, anchor, is_silent) = {
         let guard = state.transfer_state.lock().await;
         let a = &guard.launch_args;
-        (a.is_popup, a.auto_start, a.popup_anchor, a.is_silent)
+        (a.chosen, a.auto_start, a.popup_anchor, a.is_silent)
     };
 
     // A --silent (background) instance stays hidden; forwarded popups/transfers show it later.
@@ -1290,14 +1222,13 @@ async fn app_ready_to_show(window: tauri::WebviewWindow, state: State<'_, AppSta
         return Ok(());
     }
 
-    // Size, place and show on the main thread so the popup is measured after resizing.
+    // Size, place and show on the main thread so the window is measured after resizing.
     let win = window.clone();
     window
         .run_on_main_thread(move || {
-            if is_popup {
+            if chosen {
                 #[cfg(target_os = "windows")]
-                place_popup_window(&win, anchor);
-                let _ = win.set_always_on_top(true);
+                place_compact_window(&win, anchor);
             } else if auto_start {
                 let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
                     width: 580.0,
@@ -1310,6 +1241,7 @@ async fn app_ready_to_show(window: tauri::WebviewWindow, state: State<'_, AppSta
             let _ = win.set_focus();
             #[cfg(target_os = "windows")]
             force_window_to_foreground(&win);
+            signals::announce_takeover();
         })
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -1326,17 +1258,13 @@ async fn close_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
 }
 
 /// Cancels a running transfer, lets it remove its temporary file and write its history, applies
-/// a staged update and exits. Returns without exiting only when new work arrived while it was
-/// waiting for a running Explorer copy.
+/// a staged update and exits. Jobs that arrived too late for the UI go to a new process.
 async fn shut_down(app: AppHandle, state: AppState) {
     if state.closing.swap(true, Ordering::SeqCst) {
         return; // already under way
     }
-    let take_deferred = || {
-        std::mem::take(&mut *state.deferred_args.lock().unwrap_or_else(|e| e.into_inner()))
-    };
     // The UI drops its queue and must not start the next job once this one is canceled.
-    let _ = app.emit("app_closing", true);
+    let _ = app.emit("app_closing", ());
     state.cancel_flag.store(true, Ordering::SeqCst);
 
     // Unblock any conflict sender so waiting threads can proceed
@@ -1360,31 +1288,27 @@ async fn shut_down(app: AppHandle, state: AppState) {
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
 
-    // Exiting would abort a copy Explorer is still doing for us. The window is already hidden.
-    if state.explorer_ops.load(Ordering::SeqCst) > 0 {
-        log_engine("shut_down: waiting for a running Explorer operation");
-        while state.explorer_ops.load(Ordering::SeqCst) > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let arrived = take_deferred();
-        if !arrived.is_empty() {
-            state.closing.store(false, Ordering::SeqCst);
-            let _ = app.emit("app_closing", false);
-            let state = Arc::new(state.clone());
-            for args in arrived {
-                let (app_clone, state_clone) = (app.clone(), Arc::clone(&state));
-                let _ = app.run_on_main_thread(move || {
-                    handle_forwarded_cli_args(&app_clone, &state_clone, &args);
-                });
-            }
-            return;
-        }
-    }
-
     // Safety fallback: ensure any remaining partial files are deleted
     cleanup_partial_transfers(&state).await;
 
-    let mut deferred = take_deferred();
+    // A request the main thread began to handle just before `closing` was set reaches
+    // `waiting_jobs` first; every later one stays in `received_args`.
+    let (handled, main_thread) = tokio::sync::oneshot::channel();
+    let _ = app.run_on_main_thread(move || {
+        let _ = handled.send(());
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), main_thread).await;
+
+    // Nothing is confirmed to other processes from here on, so what is collected now is complete.
+    *state.accepts_requests.lock().await = false;
+    let mut deferred = std::mem::take(&mut *state.received_args.lock().unwrap_or_else(|e| e.into_inner()));
+    let unfetched = std::mem::take(&mut *state.waiting_jobs.lock().unwrap_or_else(|e| e.into_inner()));
+    for job in unfetched {
+        match popup::chosen_args(&job.sources, &job.destination, &job.mode, None) {
+            Ok(args) => deferred.push(std::iter::once(String::new()).chain(args).collect()),
+            Err(e) => log_engine(&format!("shut_down: a waiting job could not be passed on: {}", e)),
+        }
+    }
 
     // Apply any staged silent update on exit. The installer closes every running instance, so
     // it has to wait when another one is about to be started.
@@ -1394,7 +1318,6 @@ async fn shut_down(app: AppHandle, state: AppState) {
     }
 
     flush_telemetry();
-    deferred.extend(take_deferred());
     if !deferred.is_empty() {
         // Give up the single-instance role first, or the new process would report back to us.
         if let Some(handle) = PRIMARY_MUTEX_HANDLE.get() {
@@ -2133,6 +2056,7 @@ fn spawn_transfer_worker(
     };
     let close_when_done = on_finish == "close_app";
     let pending_jobs = Arc::clone(&state.pending_jobs);
+    let waiting_jobs = Arc::clone(&state.waiting_jobs);
     let last_folders = Arc::clone(&state.last_folders);
 
     let app_coord = app.clone();
@@ -2291,13 +2215,16 @@ fn spawn_transfer_worker(
                     if current_worker_status == "completed" {
                         let has_errors = !failed_items.is_empty();
                         OnFinishExecutor::play_completion_sound(has_errors);
-                        let pending = pending_jobs.load(Ordering::SeqCst);
+                        let pending = pending_jobs.load(Ordering::SeqCst)
+                            + waiting_jobs.lock().unwrap_or_else(|e| e.into_inner()).len();
                         if pending > 0 {
                             log_engine(&format!("On-finish action deferred: {} more job(s) pending", pending));
                         } else if close_when_done {
                             if !has_errors {
                                 let _ = app_coord.emit("on_finish_close", ());
                             }
+                        } else if signals::is_raised(signals::POPUP_WORK) {
+                            log_engine("On-finish action skipped: a choice window or an Explorer copy is open");
                         } else if let Err(err_msg) = OnFinishExecutor::execute(on_finish_action) {
                             log_engine(&format!("CRITICAL: OnFinishExecutor error: {}", err_msg));
                             tracing::error!("OnFinishExecutor error: {}", err_msg);
@@ -2972,6 +2899,13 @@ fn apply_silent_update_on_exit() {
         return;
     }
 
+    // The installer closes every DeepNode Copy process, also one that waits for an answer or
+    // lets Explorer copy. The update stays staged until the next time.
+    if signals::is_raised(signals::POPUP_WORK) {
+        log_engine("staged update postponed: a choice window or an Explorer copy is open");
+        return;
+    }
+
     let meta_str = match std::fs::read_to_string(&json_path) {
         Ok(s) => s,
         Err(_) => return,
@@ -3053,6 +2987,13 @@ fn apply_pending_update_at_startup() {
     let json_path = update_dir.join("pending_update.json");
 
     if !json_path.exists() {
+        return;
+    }
+
+    // The installer closes every DeepNode Copy process, also one that waits for an answer or
+    // lets Explorer copy. The update stays staged until the next time.
+    if signals::is_raised(signals::POPUP_WORK) {
+        log_engine("staged update postponed: a choice window or an Explorer copy is open");
         return;
     }
 
@@ -4005,7 +3946,28 @@ fn remove_legacy_autostart() {
     }
 }
 
+/// Where a paste without a target folder goes.
+fn desktop_folder() -> String {
+    std::env::var("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Desktop").to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut launch_args = parse_cli_args(&raw_args);
+    if launch_args.is_popup && !launch_args.sources.is_empty() {
+        // Ahead of everything else: this process only shows the choice window.
+        launch_args.consume_list_files();
+        popup::run(popup::Request {
+            sources: launch_args.sources,
+            destination: launch_args.destination.unwrap_or_else(desktop_folder),
+            move_files: launch_args.mode == "move",
+            anchor: launch_args.popup_anchor,
+        });
+        return;
+    }
+
     cleanup_stale_temp_lists();
     cleanup_stale_update_files();
     #[cfg(target_os = "windows")]
@@ -4031,7 +3993,6 @@ fn main() {
 
     let _sentry_guard = sentry::init((sentry_dsn, sentry_opts));
 
-    let raw_args: Vec<String> = std::env::args().collect();
     log_engine(&format!(
         "DeepNodeCopy main starting (PID: {}). Command line args: {:?}",
         std::process::id(),
@@ -4041,69 +4002,70 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn check_single_instance(raw_args: &[String]) -> bool {
-    use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
 
-    let mutex_name = w!("Local\\DeepNodeCopy_SingleInstance_Mutex");
-
-    // 1. Try opening existing mutex first
-    let already_exists = unsafe {
-        OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, mutex_name).is_ok()
-    };
-
-    if already_exists {
-        log_engine(&format!(
-            "Secondary instance detected via OpenMutexW (PID: {}). Forwarding args to primary instance via Named Pipe...",
-            std::process::id()
-        ));
-        unsafe {
-            // Explicitly allow primary instance to bring itself to foreground
-            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(0xFFFFFFFF);
-        }
-        let mut sent = false;
-        for attempt in 1..=15 {
-            if try_send_args_to_existing_instance(raw_args) {
-                log_engine(&format!(
-                    "Arguments successfully forwarded on attempt {}. Exiting secondary process (PID: {}).",
-                    attempt,
-                    std::process::id()
-                ));
-                sent = true;
-                break;
+    // Losing the user's copy/move is worse than a second window: if the primary instance does
+    // not confirm in time, this one continues on its own.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut attempt = 0;
+    loop {
+        // Creating and checking in one step: two processes started at the same moment (two choice
+        // windows answered in a row) cannot both become the primary instance.
+        let mutex_res = unsafe { CreateMutexW(None, true, w!("Local\\DeepNodeCopy_SingleInstance_Mutex")) };
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        match mutex_res {
+            // Holding it would keep the name alive after the primary instance has exited.
+            Ok(handle) if already_exists => {
+                let _ = unsafe { CloseHandle(handle) };
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // This is the primary instance: keep the mutex open for the life of the process.
+            Ok(handle) => {
+                log_engine(&format!(
+                    "Primary instance mutex created successfully (PID: {}, handle={:?})",
+                    std::process::id(),
+                    handle
+                ));
+                let _ = PRIMARY_MUTEX_HANDLE.set(handle.0 as isize);
+                return true;
+            }
+            Err(e) => {
+                log_engine(&format!("Primary instance CreateMutexW warning: {:?}", e));
+                return true;
+            }
         }
-        if !sent {
-            // Losing the user's copy/move is worse than a second window: if the primary
-            // instance's pipe is stuck, continue as an independent instance.
+
+        attempt += 1;
+        if attempt == 1 {
             log_engine(&format!(
-                "WARNING: Failed to forward arguments to primary instance after 15 attempts. Starting standalone instance instead (PID: {}).",
+                "Secondary instance detected (PID: {}). Forwarding args to primary instance via Named Pipe...",
+                std::process::id()
+            ));
+            unsafe {
+                // Explicitly allow primary instance to bring itself to foreground
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(0xFFFFFFFF);
+            }
+        }
+        if try_send_args_to_existing_instance(raw_args) {
+            log_engine(&format!(
+                "Arguments successfully forwarded on attempt {}. Exiting secondary process (PID: {}).",
+                attempt,
+                std::process::id()
+            ));
+            return false;
+        }
+        if std::time::Instant::now() >= give_up {
+            log_engine(&format!(
+                "WARNING: Failed to forward arguments to primary instance after {} attempts. Starting standalone instance instead (PID: {}).",
+                attempt,
                 std::process::id()
             ));
             return true;
         }
-        return false;
+        // The primary instance is still starting or just closing: then this one may take its place.
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-
-    // 2. This is the primary instance: create the mutex and keep it open permanently in static memory
-    let mutex_res = unsafe {
-        CreateMutexW(None, true, mutex_name)
-    };
-    match mutex_res {
-        Ok(handle) => {
-            log_engine(&format!(
-                "Primary instance mutex created successfully (PID: {}, handle={:?})",
-                std::process::id(),
-                handle
-            ));
-            let _ = PRIMARY_MUTEX_HANDLE.set(handle.0 as isize);
-        }
-        Err(e) => {
-            log_engine(&format!("Primary instance CreateMutexW warning: {:?}", e));
-        }
-    }
-
-    true
 }
 
     #[cfg(target_os = "windows")]
@@ -4175,11 +4137,21 @@ fn check_single_instance(raw_args: &[String]) -> bool {
         }
     };
 
-    let launch_args = parse_cli_args(&raw_args);
+    launch_args.consume_list_files();
     log_engine(&format!(
-        "Parsed CLI launch args: sources={:?}, dest={:?}, mode={}, auto_start={}, is_popup={}",
-        launch_args.sources, launch_args.destination, launch_args.mode, launch_args.auto_start, launch_args.is_popup
+        "Parsed CLI launch args: sources={:?}, dest={:?}, mode={}, auto_start={}, chosen={}",
+        launch_args.sources, launch_args.destination, launch_args.mode, launch_args.auto_start, launch_args.chosen
     ));
+    // An answered job goes the same way as one that arrives later: into the UI's queue.
+    let mut waiting_jobs = Vec::new();
+    if launch_args.chosen && !launch_args.sources.is_empty() {
+        waiting_jobs.extend(launch_args.destination.take().map(|destination| WaitingJob {
+            sources: std::mem::take(&mut launch_args.sources),
+            destination,
+            mode: launch_args.mode.clone(),
+            conflict_policy: launch_args.conflict_policy.clone(),
+        }));
+    }
 
     let initial_state = CurrentTransferState {
         status: "idle".to_string(),
@@ -4199,9 +4171,11 @@ fn check_single_instance(raw_args: &[String]) -> bool {
         last_config: Arc::new(Mutex::new(None)),
         last_folders: Arc::new(Mutex::new(FolderPlan::default())),
         pending_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        explorer_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        waiting_jobs: Arc::new(std::sync::Mutex::new(waiting_jobs)),
+        transfer_signal: Arc::new(std::sync::Mutex::new(None)),
         closing: Arc::new(AtomicBool::new(false)),
-        deferred_args: Arc::new(std::sync::Mutex::new(Vec::new())),
+        received_args: Arc::new(std::sync::Mutex::new(Vec::new())),
+        accepts_requests: Arc::new(tokio::sync::Mutex::new(true)),
         db: Arc::new(Mutex::new(db_instance)),
         conflict_sender: Arc::new(tokio::sync::Mutex::new(None)),
         transfer_state: Arc::new(tokio::sync::Mutex::new(initial_state)),
@@ -4265,10 +4239,9 @@ fn check_single_instance(raw_args: &[String]) -> bool {
                 }
 
                 if let Some(win) = app.get_webview_window("main") {
-                    if launch_args_for_setup.is_popup {
+                    if launch_args_for_setup.chosen {
                         #[cfg(target_os = "windows")]
-                        place_popup_window(&win, launch_args_for_setup.popup_anchor);
-                        let _ = win.set_always_on_top(true);
+                        place_compact_window(&win, launch_args_for_setup.popup_anchor);
                     } else if launch_args_for_setup.auto_start {
                         let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
                             width: 580.0,
@@ -4309,6 +4282,10 @@ fn check_single_instance(raw_args: &[String]) -> bool {
             .invoke_handler(tauri::generate_handler![
                 app_ready_to_show,
                 set_pending_jobs,
+                take_waiting_jobs,
+                set_transfer_active,
+                sync_popup_settings,
+                set_popup_remember,
                 close_app,
                 start_transfer,
                 pause_transfer,
@@ -4353,7 +4330,6 @@ fn check_single_instance(raw_args: &[String]) -> bool {
                 open_folder,
                 start_dragging,
                 get_clipboard_files,
-                explorer_copy,
                 apply_staged_update_now
             ])
             .build(tauri::generate_context!())
@@ -4388,12 +4364,31 @@ mod cli_args_tests {
         std::fs::write(&list, format!("{}\n", source.display())).unwrap();
 
         let star = format!("*{}", list.display());
-        let parsed = parse_cli_args(&args(&["deepnode-gui.exe", "--popup", "--pos", "10,20", "--mode", "copy", &star, "D:\\"]));
+        let mut parsed = parse_cli_args(&args(&["deepnode-gui.exe", "--popup", "--pos", "10,20", "--mode", "copy", &star, "D:\\"]));
 
         assert!(parsed.is_popup);
         assert_eq!(parsed.sources, vec![source.to_string_lossy().to_string()]);
         assert_eq!(parsed.destination.as_deref(), Some("D:\\"));
+        assert!(list.exists(), "a process that only forwards its arguments must leave the list");
+        parsed.consume_list_files();
         assert!(!list.exists(), "the temporary list file must be consumed");
+    }
+
+    #[test]
+    fn answered_job_reaches_the_main_app_unchanged() {
+        let sources = vec![r"D:\Belgelerim\yıllık rapor.txt".to_string(), r"E:\资料\-a b.bin".to_string()];
+        let destination = r"D:\Yedek klasörü\2026";
+        let mut line = args(&["deepnode-gui.exe"]);
+        line.extend(popup::chosen_args(&sources, destination, "move", Some((-1200, 35))).unwrap());
+
+        let mut parsed = parse_cli_args(&line);
+        parsed.consume_list_files();
+
+        assert!(parsed.chosen && !parsed.is_popup && !parsed.auto_start);
+        assert_eq!(parsed.sources, sources);
+        assert_eq!(parsed.destination.as_deref(), Some(destination));
+        assert_eq!((parsed.mode.as_str(), parsed.popup_anchor), ("move", Some((-1200, 35))));
+        assert!(!Path::new(line.iter().find_map(|a| a.strip_prefix('*')).unwrap()).exists());
     }
 
     #[test]

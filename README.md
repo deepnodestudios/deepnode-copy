@@ -2,6 +2,8 @@
 
 **DeepNode Copy**, Windows işletim sistemi için geliştirilmiş, ultra hafif, donanım hızında ve güvenilir bir dosya kopyalama, taşıma ve bütünlük doğrulama yöneticisidir. Modern Rust çekirdek motoru, SIMD hash algoritmaları, asenkron Win32 Overlapped Direct I/O ve şık Tauri v2 + React arayüzü ile yüksek performanslı dosya yönetimi sunar.
 
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
+
 ---
 
 ## ⚡ Temel Mimari ve Özellikler
@@ -56,6 +58,7 @@ Hedefte aynı isimli dosya olduğunda:
 ---
 
 ### 5. Arayüz (GUI) & Kullanıcı Deneyimi
+- **Seçim Penceresi**: Yapıştırınca/sürükleyince farenin yanında açılan, WebView2 kullanmayan yerel (Rust + Slint) pencere: `src-tauri/ui/popup.slint`, `src-tauri/src/popup.rs`.
 - **Kompakt (Mini İlerleme Barı)**: Masaüstünde az yer kaplayan ultra minimalist ilerleme penceresi.
 - **Genişletilmiş Görünüm**: Gerçek zamanlı dalga formu Hız Grafiği (Speed Chart), detaylı dosya listesi, Başarılı/Atlanan/Hatalı filtreleri.
 - **Her Zaman Üstte (Always On Top)** desteği.

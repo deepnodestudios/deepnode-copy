@@ -16,17 +16,19 @@ import {
   FilePhase,
   filePhaseLabel,
   TransferJob,
+  WaitingJob,
+  PopupSettings,
 } from "./types";
 import { CompactView } from "./components/CompactView";
 import { ExpandedView } from "./components/ExpandedView";
 import { VerifyModal } from "./components/VerifyModal";
-import { CopyPasteModal } from "./components/CopyPasteModal";
 import { ConflictModal } from "./components/ConflictModal";
 import { AboutModal } from "./components/AboutModal";
 import { Language, translations } from "./i18n";
 
-const POPUP_REMEMBER_KEY = "deepnode_copy_popup_remember";
-const POPUP_LAST_CHOICE_KEY = "deepnode_copy_popup_last_choice";
+// Written by versions whose choice window was part of this page; read once to carry them over.
+const OLD_POPUP_REMEMBER_KEY = "deepnode_copy_popup_remember";
+const OLD_POPUP_LAST_CHOICE_KEY = "deepnode_copy_popup_last_choice";
 const SETTING_ON_FINISH = "deepnode_copy_on_finish";
 const SETTING_CONFLICT = "deepnode_copy_conflict_policy";
 const SETTING_VERIFY = "deepnode_copy_verify_mode";
@@ -81,41 +83,22 @@ export const App: React.FC = () => {
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [verifyModalOpen, setVerifyModalOpen] = useState(false);
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
-  // Pastes/drops waiting for the user's choice (the first is shown) and jobs waiting for the
-  // running transfer. The refs are the source of truth for event handlers registered once.
-  const [popups, setPopups] = useState<TransferJob[]>([]);
+  // Jobs waiting for the running transfer. The ref is the source of truth for event handlers
+  // registered once.
   const [queue, setQueue] = useState<TransferJob[]>([]);
-  const [explorerOps, setExplorerOps] = useState(0);
   const [queueFailures, setQueueFailures] = useState(0);
-  const popupsRef = React.useRef<TransferJob[]>([]);
   const queueRef = React.useRef<TransferJob[]>([]);
-  const explorerOpsRef = React.useRef(0);
   const nextJobIdRef = React.useRef(1);
   const workerBusyRef = React.useRef(false);
   const cancelingRef = React.useRef(false);
   const closingRef = React.useRef(false);
-  const popup = popups[0] ?? null;
-  const copyPasteModalOpen = popup !== null;
+  /** Set while jobs are on their way from the backend: neither side counts them then. */
+  const fetchingJobsRef = React.useRef(false);
 
-  const pendingJobCount = () =>
-    popupsRef.current.length + queueRef.current.length + explorerOpsRef.current;
-  const syncPendingJobs = () => {
-    invoke("set_pending_jobs", { count: pendingJobCount() }).catch(() => {});
-  };
-  const updatePopups = (next: TransferJob[]) => {
-    popupsRef.current = next;
-    setPopups(next);
-    syncPendingJobs();
-  };
   const updateQueue = (next: TransferJob[]) => {
     queueRef.current = next;
     setQueue(next);
-    syncPendingJobs();
-  };
-  const addExplorerOps = (delta: number) => {
-    explorerOpsRef.current += delta;
-    setExplorerOps(explorerOpsRef.current);
-    syncPendingJobs();
+    invoke("set_pending_jobs", { count: next.length }).catch(() => {});
   };
   const makeJob = (job: Omit<TransferJob, "id">): TransferJob => ({ ...job, id: nextJobIdRef.current++ });
   const [isInitialized, setIsInitialized] = useState(false);
@@ -142,37 +125,37 @@ export const App: React.FC = () => {
     }
   };
 
-  const [rememberPopupChoice, setRememberPopupChoiceState] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(POPUP_REMEMBER_KEY) !== "false";
-    } catch {
-      return true;
-    }
-  });
-  const [lastPopupChoice, setLastPopupChoice] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(POPUP_LAST_CHOICE_KEY);
-    } catch {
-      return null;
-    }
-  });
+  // The choice window is a native process of its own; it reads the language and "remember last
+  // choice" from a file and can change the latter itself.
+  const [rememberPopupChoice, setRememberPopupChoiceState] = useState(true);
+  useEffect(() => {
+    const sync = async () => {
+      let remember = true;
+      let lastChoice: string | null = null;
+      try {
+        remember = localStorage.getItem(OLD_POPUP_REMEMBER_KEY) !== "false";
+        lastChoice = localStorage.getItem(OLD_POPUP_LAST_CHOICE_KEY);
+      } catch {
+        // ignore
+      }
+      if (lastChoice !== "explorer" && lastChoice !== "deepnode-copy") lastChoice = null;
+      try {
+        const shared = await invoke<PopupSettings>("sync_popup_settings", { language: lang, remember, lastChoice });
+        setRememberPopupChoiceState(shared.remember);
+      } catch (e) {
+        console.error("sync_popup_settings error:", e);
+      }
+    };
+    sync();
+    window.addEventListener("focus", sync);
+    return () => window.removeEventListener("focus", sync);
+  }, [lang]);
 
   const setRememberPopupChoice = (enabled: boolean) => {
     setRememberPopupChoiceState(enabled);
-    try {
-      localStorage.setItem(POPUP_REMEMBER_KEY, enabled ? "true" : "false");
-    } catch {
-      // ignore
-    }
-  };
-
-  const rememberPopupSelection = (id: string) => {
-    setLastPopupChoice(id);
-    try {
-      localStorage.setItem(POPUP_LAST_CHOICE_KEY, id);
-    } catch {
-      // ignore
-    }
+    invoke("set_popup_remember", { remember: enabled }).catch((e) =>
+      console.error("set_popup_remember error:", e)
+    );
   };
 
   const langRef = React.useRef(lang);
@@ -286,6 +269,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     isTransferringRef.current = isTransferring;
   }, [isTransferring]);
+  const newJobsWait = isTransferring || queue.length > 0;
+  useEffect(() => {
+    // Open choice windows say whether a job would start now or be queued.
+    invoke("set_transfer_active", { active: newJobsWait }).catch(() => {});
+  }, [newJobsWait]);
   useEffect(() => {
     transferSettingsRef.current = {
       onFinishAction,
@@ -343,7 +331,6 @@ export const App: React.FC = () => {
     let isMounted = true;
     let unlistenFn: (() => void) | null = null;
     let unlistenDragDrop: (() => void) | null = null;
-    let unlistenPopup: (() => void) | null = null;
     let unlistenRestore: (() => void) | null = null;
     let unlistenQueue: (() => void) | undefined;
     let unlistenCli: (() => void) | null = null;
@@ -572,7 +559,7 @@ export const App: React.FC = () => {
                 message: "Transfer canceled by user",
                 level: "info",
               });
-              if (!cancelingRef.current && pendingJobCount() === 0) handleCloseApp();
+              if (!cancelingRef.current && queueRef.current.length === 0) handleCloseApp();
               break;
 
             case "TransferFailed":
@@ -604,69 +591,24 @@ export const App: React.FC = () => {
         console.error("Error setting up event listener:", err);
       }
 
-      // 1.1 Listen for Explorer Ctrl+V / Drag-Drop interceptor modal trigger
+      // 1.12 Jobs answered in the choice window or handed over while a transfer runs, and the
+      // signal that the next one may start
       try {
-        const unlisten = await listen<{ sources: string[]; destination: string; mode?: string }>(
-          "open_copy_paste_modal",
-          (event) => {
-            if (!isMounted) return;
-            if (event.payload && event.payload.sources && event.payload.sources.length > 0) {
-              updatePopups([
-                ...popupsRef.current,
-                makeJob({
-                  sources: event.payload.sources,
-                  destination: event.payload.destination || "",
-                  mode: event.payload.mode === "move" ? "move" : "copy",
-                }),
-              ]);
-            }
-          }
-        );
-        if (!isMounted) {
-          unlisten();
-        } else {
-          unlistenPopup = unlisten;
-        }
-      } catch (err) {
-        console.error("Error setting up open_copy_paste_modal listener:", err);
-      }
-
-      // 1.12 Jobs handed over while a transfer runs, and the signal that the next one may start
-      try {
-        const unlistenEnqueue = await listen<{
-          sources: string[];
-          destination: string;
-          mode: string;
-          conflict_policy?: string;
-        }>("enqueue_job", (event) => {
-          if (!isMounted) return;
-          const p = event.payload;
-          updateQueue([
-            ...queueRef.current,
-            makeJob({
-              sources: p.sources,
-              destination: p.destination,
-              mode: p.mode === "move" ? "move" : "copy",
-              conflictPolicy: p.conflict_policy,
-            }),
-          ]);
-          startNextJob();
+        const unlistenEnqueue = await listen("jobs_waiting", () => {
+          if (isMounted) acceptWaitingJobs();
         });
         // "Close when finished". The compact view closes itself after its own countdown, which
         // the user can hold by hovering.
         const unlistenFinish = await listen("on_finish_close", () => {
           if (!isMounted || isCompactRef.current) return;
           setTimeout(() => {
-            if (!workerBusyRef.current && pendingJobCount() === 0) handleCloseApp();
+            if (!workerBusyRef.current && queueRef.current.length === 0) handleCloseApp();
           }, 1200);
         });
-        const unlistenClosing = await listen<boolean>("app_closing", (event) => {
+        const unlistenClosing = await listen("app_closing", () => {
           if (!isMounted) return;
-          closingRef.current = event.payload;
-          if (event.payload) {
-            updateQueue([]);
-            updatePopups([]);
-          }
+          closingRef.current = true;
+          updateQueue([]);
         });
         const unlistenIdle = await listen("transfer_worker_idle", () => {
           if (!isMounted) return;
@@ -694,7 +636,6 @@ export const App: React.FC = () => {
       try {
         const unlisten = await listen("restore_main_ui", () => {
           if (!isMounted) return;
-          updatePopups([]);
           setIsCompact(false);
         });
         if (!isMounted) {
@@ -799,10 +740,12 @@ export const App: React.FC = () => {
           if (curState.active_conflict) {
             setActiveConflict(curState.active_conflict);
           }
+          await acceptWaitingJobs();
           setIsInitialized(true);
           invoke("app_ready_to_show").catch(() => {});
           return;
         }
+        await acceptWaitingJobs();
 
         const args = curState?.launch_args || (await invoke<LaunchArgs>("get_launch_args"));
         if (args.sources && args.sources.length > 0) {
@@ -811,17 +754,7 @@ export const App: React.FC = () => {
           if (args.destination) {
             setDestination(args.destination);
           }
-          if (args.is_popup) {
-            updatePopups([
-              ...popupsRef.current,
-              makeJob({
-                sources: args.sources,
-                destination: args.destination || "",
-                mode: args.mode === "move" ? "move" : "copy",
-              }),
-            ]);
-            setIsCompact(false);
-          } else if (args.auto_start && args.destination) {
+          if (args.auto_start && args.destination) {
             if (isStartingTransferRef.current) return;
             isStartingTransferRef.current = true;
             const settings = transferSettingsRef.current;
@@ -893,7 +826,6 @@ export const App: React.FC = () => {
       isMounted = false;
       if (unlistenFn) unlistenFn();
       if (unlistenDragDrop) unlistenDragDrop();
-      if (unlistenPopup) unlistenPopup();
       if (unlistenRestore) unlistenRestore();
       if (unlistenQueue) unlistenQueue();
       if (unlistenCli) unlistenCli();
@@ -901,12 +833,10 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (activeConflict && !copyPasteModalOpen) {
-      if (isCompact) {
-        invoke("set_conflict_mode", { active: true, isCompact: true }).catch(() => {});
-      }
+    if (activeConflict && isCompact) {
+      invoke("set_conflict_mode", { active: true, isCompact: true }).catch(() => {});
     }
-  }, [activeConflict, isCompact, copyPasteModalOpen]);
+  }, [activeConflict, isCompact]);
 
   const handleAddFiles = async () => {
     try {
@@ -975,7 +905,7 @@ export const App: React.FC = () => {
     setExcludedPaths([]);
   };
 
-  /** Runs one job from the popup or the queue. */
+  /** Runs one job from the queue. */
   const runJob = async (job: TransferJob) => {
     isStartingTransferRef.current = true;
     workerBusyRef.current = true;
@@ -1044,82 +974,36 @@ export const App: React.FC = () => {
     runJob(next);
   };
 
-  /** Gives the window back to the transfer view after a popup was answered. */
-  const restoreTransferView = async (compact: boolean) => {
-    setIsCompact(compact);
+  /** Queues the jobs the backend holds for this window and starts the first when idle. */
+  const acceptWaitingJobs = async () => {
+    // While closing they stay in the backend, which passes them to a new process.
+    if (closingRef.current) return;
+    let waiting: WaitingJob[] = [];
+    fetchingJobsRef.current = true;
     try {
-      if (compact && activeConflict) {
-        // The conflict question needs more room than the plain transfer view.
-        await invoke("set_conflict_mode", { active: true, isCompact: true });
-      } else {
-        await invoke("toggle_compact_mode", { compact });
-      }
-      // The chooser popup is topmost; the transfer view follows the user's pin setting.
-      await invoke("set_always_on_top", { alwaysOnTop });
-      await getCurrentWindow().show();
+      waiting = await invoke<WaitingJob[]>("take_waiting_jobs");
     } catch (e) {
-      console.error(e);
+      console.error("take_waiting_jobs error:", e);
+    } finally {
+      fetchingJobsRef.current = false;
     }
-  };
-
-  /** After a popup closed without starting a job here: keep running work visible, else quit. */
-  const leavePopup = async () => {
-    if (popupsRef.current.length > 0) return;
-    const keepOpen =
-      workerBusyRef.current ||
-      isStartingTransferRef.current ||
-      pendingJobCount() > 0 ||
-      transferStatus === "failed" ||
-      queueFailures > 0;
-    if (keepOpen) {
-      await restoreTransferView(isCompact || workerBusyRef.current);
-    } else {
-      await handleCloseApp();
-    }
-  };
-
-  const handlePopupClose = async () => {
-    updatePopups(popupsRef.current.slice(1));
-    await leavePopup();
-  };
-
-  const handlePopupExplorer = async (job: TransferJob) => {
-    addExplorerOps(1);
-    updatePopups(popupsRef.current.slice(1));
-    if (popupsRef.current.length === 0) {
-      if (workerBusyRef.current) {
-        await restoreTransferView(isCompact);
-      } else {
-        await getCurrentWindow().hide().catch(() => {});
-      }
-    }
-    try {
-      await invoke("explorer_copy", {
-        sources: job.sources,
-        destination: job.destination,
-        mode: job.mode,
-      });
-    } catch (e) {
-      console.error("Explorer copy failed:", e);
-      addExplorerOps(-1);
-      await getCurrentWindow().show().catch(() => {});
-      alert(`${getTranslation().statusFailed}: ${e}`);
-      await leavePopup();
-      return;
-    }
-    addExplorerOps(-1);
-    if (!workerBusyRef.current && pendingJobCount() === 0) {
-      await leavePopup();
-    }
-  };
-
-  const handlePopupDeepNode = async (job: TransferJob) => {
-    if (!workerBusyRef.current && queueRef.current.length === 0) setQueueFailures(0);
-    // Queue first: the job must never be only in this function while the view changes.
-    updateQueue([...queueRef.current, job]);
-    updatePopups(popupsRef.current.slice(1));
-    if (popupsRef.current.length === 0) {
-      await restoreTransferView(workerBusyRef.current ? isCompact || !isTransferring : true);
+    if (waiting.length === 0) return;
+    const idle = !workerBusyRef.current && queueRef.current.length === 0;
+    updateQueue([
+      ...queueRef.current,
+      ...waiting.map((job) =>
+        makeJob({
+          sources: job.sources,
+          destination: job.destination,
+          mode: job.mode === "move" ? "move" : "copy",
+          conflictPolicy: job.conflict_policy ?? undefined,
+        })
+      ),
+    ]);
+    if (idle) {
+      setQueueFailures(0);
+      setIsCompact(true);
+      await invoke("toggle_compact_mode", { compact: true }).catch(() => {});
     }
     startNextJob();
   };
@@ -1197,6 +1081,8 @@ export const App: React.FC = () => {
   };
 
   const handleCloseApp = async () => {
+    if (fetchingJobsRef.current) return; // a job is just arriving and is about to start
+    closingRef.current = true; // jobs arriving from now on are for the next process
     try {
       await Sentry.flush(1500).catch(() => false); // send queued events before the process exits
       await invoke("close_app");
@@ -1241,11 +1127,11 @@ export const App: React.FC = () => {
       console.error("cancel_transfer error:", e);
     }
     setActiveConflict(null);
-    if (pendingJobCount() > 0) {
+    if (queueRef.current.length > 0) {
       // Only this transfer was canceled. Let its last events arrive before the next one starts.
       await new Promise((resolve) => setTimeout(resolve, 200));
       cancelingRef.current = false;
-      if (isCompact && popupsRef.current.length === 0) {
+      if (isCompact) {
         await invoke("toggle_compact_mode", { compact: true }).catch(() => {});
       }
       startNextJob();
@@ -1466,29 +1352,8 @@ export const App: React.FC = () => {
   }
 
   return (
-    <main data-tauri-drag-region={copyPasteModalOpen ? "false" : "deep"} className="w-screen h-screen overflow-hidden bg-[#070a12] text-neutral-100 flex flex-col font-sans select-none">
-      {popup ? (
-        <CopyPasteModal
-          key={popup.id}
-          isOpen={true}
-          mode={popup.mode}
-          source={
-            popup.sources.length > 1
-              ? `${popup.sources[0]} (+${popup.sources.length - 1} ${translations[lang]?.selectedItems || "öğe"})`
-              : popup.sources[0] || ""
-          }
-          destination={popup.destination}
-          willQueue={isTransferring || queue.length > 0}
-          onClose={handlePopupClose}
-          onSelectExplorer={() => handlePopupExplorer(popup)}
-          onSelectDeepNodeCopy={() => handlePopupDeepNode(popup)}
-          lang={lang}
-          rememberChoice={rememberPopupChoice}
-          lastChoice={lastPopupChoice}
-          onRememberChoice={rememberPopupSelection}
-          onChangeRememberChoice={setRememberPopupChoice}
-        />
-      ) : isCompact ? (
+    <main data-tauri-drag-region="deep" className="w-screen h-screen overflow-hidden bg-[#070a12] text-neutral-100 flex flex-col font-sans select-none">
+      {isCompact ? (
         <CompactView
           stats={stats}
           source={stagedSources[0] || ""}
@@ -1498,7 +1363,7 @@ export const App: React.FC = () => {
           speedHistory={speedHistory}
           queuedJobs={queue.length}
           queueFailures={queueFailures}
-          holdOpen={queue.length > 0 || explorerOps > 0 || queueFailures > 0}
+          holdOpen={queue.length > 0 || queueFailures > 0}
           onClearQueue={() => updateQueue([])}
           alwaysOnTop={alwaysOnTop}
           directIo={directIo}
@@ -1612,7 +1477,7 @@ export const App: React.FC = () => {
 
       {/* File Conflict Resolution Modal */}
       <ConflictModal
-        conflict={popup ? null : activeConflict}
+        conflict={activeConflict}
         onResolve={handleResolveConflict}
         onCancelTransfer={handleCancel}
         lang={lang}

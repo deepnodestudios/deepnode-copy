@@ -1,0 +1,503 @@
+// The copy/paste choice window. Its look follows the web version it replaced; positions are logical
+// pixels in the fixed 480 x 220 window and are mirrored for right-to-left languages by `Dir`.
+// Icon outlines: lucide (ISC licence).
+
+global Dir {
+    in property <bool> rtl;
+    pure public function x(x: length, width: length, parent-width: length) -> length {
+        rtl ? parent-width - x - width : x
+    }
+}
+
+global Fonts {
+    in property <string> mono: "Consolas";
+}
+
+// A lucide icon: `outline` holds its paths, drawn on the usual 24 x 24 grid.
+component Icon inherits Path {
+    in property <string> outline;
+    commands: outline;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke-width: 2px * (self.width / 24px);
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+component IconButton inherits FocusScope {
+    in property <string> label;
+    in property <string> outline;
+    in property <color> hover-color;
+    in property <bool> active;
+    callback clicked;
+
+    width: 22px;
+    height: 22px;
+    focus-on-click: false;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        border-radius: 4px;
+        background: touch.has-hover || root.active ? #262626 : transparent;
+        border-width: root.has-focus ? 1px : 0px;
+        border-color: #818cf8;
+        Icon {
+            width: 14px;
+            height: 14px;
+            outline: root.outline;
+            stroke: touch.has-hover || root.active ? root.hover-color : #a3a3a3;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component OptionRow inherits FocusScope {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> subtitle-font;
+    in property <string> shortcut;
+    in property <string> outline;
+    in property <color> icon-color;
+    in property <bool> selected;
+    in property <int> index;
+    callback chosen;
+
+    height: 45px;
+    focus-on-click: false;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-description: root.subtitle;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-item-index: root.index;
+    accessible-item-count: 2;
+    accessible-action-default => { root.chosen(); }
+
+    Rectangle {
+        border-radius: 8px;
+        background: root.selected ? #4f46e5e6 : transparent;
+    }
+    Icon {
+        x: Dir.x(12px, self.width, root.width);
+        width: 24px;
+        height: 24px;
+        outline: root.outline;
+        stroke: root.icon-color;
+    }
+    title-text := Text {
+        x: Dir.x(46px, self.width, root.width);
+        y: 5px;
+        width: root.width - 46px - 70px;
+        text: root.title;
+        color: root.selected ? white : #e5e5e5;
+        font-size: 12px;
+        font-weight: 500;
+        overflow: elide;
+        horizontal-alignment: Dir.rtl ? right : left;
+    }
+    Text {
+        x: title-text.x;
+        y: 23px;
+        width: title-text.width;
+        text: root.subtitle;
+        color: root.selected ? #e0e7ff : #a3a3a3;
+        font-size: 10px;
+        font-family: root.subtitle-font;
+        overflow: elide;
+        horizontal-alignment: Dir.rtl ? right : left;
+    }
+    badge := Rectangle {
+        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        width: root.selected ? 43px : 20px;
+        height: 20px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.selected ? #818cf8 : #404040;
+        background: root.selected ? #4338cacc : #262626cc;
+        Text {
+            text: root.selected ? "Enter" : root.shortcut;
+            color: root.selected ? white : #a3a3a3;
+            font-size: 10px;
+            font-weight: root.selected ? 700 : 400;
+            font-family: Fonts.mono;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        // Like the web version: the press itself answers, not the release.
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.chosen();
+            }
+        }
+        changed has-hover => {
+            if (self.has-hover) { root.focus(); }
+        }
+    }
+}
+
+component CheckBox inherits FocusScope {
+    in property <string> label;
+    in property <string> description;
+    in property <bool> checked;
+    callback toggled;
+
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-description: root.description;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(); }
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == " ") {
+            root.toggled();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        x: Dir.x(0px, self.width, root.width);
+        y: 1px;
+        width: 14px;
+        height: 14px;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.has-focus ? #a5b4fc : #737373;
+        background: root.checked ? #4f46e5 : #171717;
+        if root.checked: Icon {
+            width: 12px;
+            height: 12px;
+            outline: "M20 6 9 17l-5-5";
+            stroke: white;
+        }
+    }
+    Text {
+        x: Dir.x(22px, self.width, root.width);
+        y: 0px;
+        width: root.width - 22px;
+        text: root.label;
+        color: #f5f5f5;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: Dir.rtl ? right : left;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component DragArea inherits TouchArea {
+    callback drag;
+    mouse-cursor: move;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+            root.drag();
+        }
+    }
+}
+
+export component ChoicePopup inherits Window {
+    in property <string> app-title;
+    in property <string> source;
+    in property <string> source-font;
+    in property <string> destination;
+    in property <string> destination-font;
+    in property <string> deepnode-subtitle;
+    in property <string> deepnode-subtitle-font;
+    in property <string> cancel-hint;
+    in property <string> cancel-hint-font;
+    in property <string> version;
+    in property <string> settings-label;
+    in property <string> remember-label;
+    in property <string> remember-description;
+    in property <bool> move-files;
+    in property <bool> rtl <=> Dir.rtl;
+    in property <string> mono-font <=> Fonts.mono;
+
+    in-out property <bool> remember;
+    in-out property <int> selected: 1;
+    /// The choice was made; the window only stays until the main window has taken over.
+    in-out property <bool> submitted;
+    /// Where Windows does not draw an outline itself.
+    in property <bool> own-outline;
+    property <bool> settings-open;
+
+    callback choose(int);
+    callback dismiss;
+    callback drag;
+    callback remember-toggled(bool);
+
+    title: root.app-title;
+    icon: @image-url("../icons/64x64.png");
+    no-frame: true;
+    always-on-top: true;
+    width: 480px;
+    height: 220px;
+    background: #171717;
+
+    public function focus-selected() {
+        if (root.selected == 0) { explorer.focus(); } else { deepnode.focus(); }
+    }
+
+    function submit(index: int) {
+        if (!root.submitted) {
+            root.selected = index;
+            root.choose(index);
+        }
+    }
+
+    function close-settings() {
+        root.settings-open = false;
+        root.focus-selected();
+    }
+
+    // Keys the focused element does not use itself arrive here.
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (root.settings-open) {
+                if (event.text == Key.Escape) {
+                    root.close-settings();
+                    return accept;
+                }
+                return reject;
+            }
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (root.submitted) {
+                return accept;
+            }
+            if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                root.selected = 1 - root.selected;
+                root.focus-selected();
+                return accept;
+            }
+            if (event.text == Key.Return || event.text == " ") {
+                root.submit(root.selected);
+                return accept;
+            }
+            if (event.text == "1" || event.text == "e" || event.text == "E") {
+                root.submit(0);
+                return accept;
+            }
+            if (event.text == "2" || event.text == "c" || event.text == "C" || event.text == "k" || event.text == "K") {
+                root.submit(1);
+                return accept;
+            }
+            reject
+        }
+
+        // Header
+        Rectangle {
+            y: 0px;
+            height: 40px;
+            background: #0a0a0acc;
+            DragArea { drag => { root.drag(); } }
+            Text {
+                x: Dir.x(15px, self.width, root.width);
+                width: 380px;
+                text: root.app-title + " - Copy & Paste";
+                color: #f5f5f5;
+                font-size: 12px;
+                font-weight: 600;
+                horizontal-alignment: Dir.rtl ? right : left;
+            }
+        }
+        Rectangle { y: 39px; height: 1px; background: #262626; }
+
+        // From / to
+        Rectangle {
+            y: 40px;
+            height: 48px;
+            background: #0a0a0a80;
+            DragArea { drag => { root.drag(); } }
+            Text {
+                x: Dir.x(17px, self.width, root.width);
+                y: 7px;
+                text: "...";
+                color: #737373;
+                font-size: 11px;
+                font-family: Fonts.mono;
+            }
+            Text {
+                x: Dir.x(38px, self.width, root.width);
+                y: 7px;
+                width: root.width - 38px - 14px;
+                text: root.source;
+                color: #d4d4d4;
+                font-size: 11px;
+                font-family: root.source-font;
+                overflow: elide;
+                horizontal-alignment: Dir.rtl ? right : left;
+            }
+            Icon {
+                x: Dir.x(20px, self.width, root.width);
+                y: 27px;
+                width: 12px;
+                height: 12px;
+                outline: "M12 5v14 M19 12 L12 19 L5 12";
+                stroke: #737373;
+            }
+            Text {
+                x: Dir.x(38px, self.width, root.width);
+                y: 25px;
+                width: root.width - 38px - 14px;
+                text: root.destination;
+                color: #d4d4d4;
+                font-size: 11px;
+                font-family: root.destination-font;
+                overflow: elide;
+                horizontal-alignment: Dir.rtl ? right : left;
+            }
+        }
+        Rectangle { y: 88px; height: 1px; background: #262626cc; }
+
+        // The two answers
+        Rectangle {
+            y: 89px;
+            height: 102px;
+            opacity: root.submitted ? 0.6 : 1;
+            explorer := OptionRow {
+                x: 8px;
+                y: 4px;
+                width: root.width - 16px;
+                index: 0;
+                title: "Explorer";
+                subtitle: "Windows Explorer";
+                subtitle-font: Fonts.mono;
+                shortcut: "1";
+                outline: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z";
+                icon-color: #fbbf24;
+                selected: root.selected == 0;
+                changed has-focus => { if (self.has-focus && !root.submitted) { root.selected = 0; } }
+                chosen => { root.submit(0); }
+            }
+            deepnode := OptionRow {
+                x: 8px;
+                y: 53px;
+                width: root.width - 16px;
+                index: 1;
+                title: root.app-title;
+                subtitle: root.deepnode-subtitle;
+                subtitle-font: root.deepnode-subtitle-font;
+                shortcut: "2";
+                outline: "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z";
+                icon-color: root.move-files ? #34d399 : #818cf8;
+                selected: root.selected == 1;
+                changed has-focus => { if (self.has-focus && !root.submitted) { root.selected = 1; } }
+                chosen => { root.submit(1); }
+            }
+        }
+
+        // Footer
+        Rectangle { y: 191px; height: 1px; background: #262626cc; }
+        Rectangle {
+            y: 192px;
+            height: 28px;
+            background: #0a0a0ab3;
+            DragArea { drag => { root.drag(); } }
+            Text {
+                x: Dir.x(13px, self.width, root.width);
+                width: 300px;
+                text: root.cancel-hint;
+                color: #737373;
+                font-size: 10px;
+                font-family: root.cancel-hint-font;
+                horizontal-alignment: Dir.rtl ? right : left;
+            }
+            Text {
+                x: Dir.x(root.width - self.width - 13px, self.width, root.width);
+                text: "DeepNode v" + root.version;
+                color: #818cf8;
+                font-size: 10px;
+                font-family: Fonts.mono;
+            }
+        }
+
+        // After the options, so Tab reaches the answers first.
+        IconButton {
+            x: Dir.x(415px, self.width, root.width);
+            y: 9px;
+            label: root.settings-label;
+            outline: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0z";
+            hover-color: #a5b4fc;
+            active: root.settings-open;
+            clicked => {
+                if (root.settings-open) { root.close-settings(); } else if (!root.submitted) { root.settings-open = true; }
+            }
+        }
+        IconButton {
+            x: Dir.x(443px, self.width, root.width);
+            y: 9px;
+            label: "Close (Esc)";
+            outline: "M18 6 L6 18 M6 6 L18 18";
+            hover-color: #fb7185;
+            clicked => { root.dismiss(); }
+        }
+
+        if root.settings-open: TouchArea {
+            clicked => { root.close-settings(); }
+            Rectangle {
+                x: Dir.x(root.width - self.width - 15px, self.width, root.width);
+                y: 37px;
+                width: 256px;
+                height: 84px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #404040;
+                background: #0c0c0c;
+                TouchArea {}
+                box := CheckBox {
+                    x: 13px;
+                    y: 12px;
+                    width: parent.width - 26px;
+                    height: 18px;
+                    label: root.remember-label;
+                    description: root.remember-description;
+                    checked: root.remember;
+                    toggled => {
+                        root.remember = !root.remember;
+                        root.remember-toggled(root.remember);
+                    }
+                    init => { self.focus(); }
+                }
+                Text {
+                    x: 13px;
+                    y: 36px;
+                    width: parent.width - 26px;
+                    text: root.remember-description;
+                    color: #a3a3a3;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Dir.rtl ? right : left;
+                }
+            }
+        }
+    }
+
+    // The dark window would otherwise melt into dark backgrounds.
+    if root.own-outline: Rectangle {
+        border-width: 1px;
+        border-color: #404040;
+    }
+}

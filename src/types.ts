@@ -87,13 +87,27 @@ export interface LaunchArgs {
   sources: string[];
   destination?: string;
   mode: string;
-  is_popup: boolean;
   auto_start: boolean;
   conflict_policy?: string;
   on_finish?: string;
 }
 
-/** A copy or move the user requested: awaiting a choice in the popup, or queued. */
+/** A job the backend holds until this window fetches it. */
+export interface WaitingJob {
+  sources: string[];
+  destination: string;
+  mode: string;
+  conflict_policy?: string | null;
+}
+
+/** What this window shares with the native choice window. */
+export interface PopupSettings {
+  language: string | null;
+  remember: boolean;
+  last_choice: string | null;
+}
+
+/** A queued copy or move. */
 export interface TransferJob {
   id: number;
   sources: string[];
