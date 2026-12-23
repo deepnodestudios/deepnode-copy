@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import * as Sentry from "@sentry/react";
 import { invoke } from "@tauri-apps/api/core";
 import App from "./App";
+import { scrubReport } from "./privacy";
 import "./index.css";
 import packageJson from "../package.json";
 
@@ -23,6 +24,7 @@ Sentry.init({
   release: `deepnode-copy@${packageJson.version}`,
   environment: import.meta.env.DEV ? "development" : "production",
   tracesSampleRate: 1.0,
+  beforeSend: scrubReport,
 });
 
 window.addEventListener("error", (e) => {

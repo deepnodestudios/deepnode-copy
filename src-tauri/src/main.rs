@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, Manager, State, Window};
 use tokio::sync::{mpsc, Mutex};
 
 mod dialog;
+mod privacy;
 
 use deepnode_core::conflict::policy::ConflictPolicy;
 use deepnode_core::engine::config::{TransferConfig, TransferMode, VerifyMode};
@@ -4028,6 +4029,7 @@ fn main() {
     sentry_opts.environment = Some(if cfg!(debug_assertions) { "development".into() } else { "production".into() });
     sentry_opts.attach_stacktrace = true;
     sentry_opts.send_default_pii = false;
+    sentry_opts.before_send = Some(Arc::new(privacy::scrub_event));
 
     let _sentry_guard = sentry::init((sentry_dsn, sentry_opts));
 
@@ -4141,7 +4143,7 @@ fn check_single_instance(raw_args: &[String]) -> bool {
             .with_writer(file)
             .with_ansi(false);
         // Log lines name the user's files. They stay on this machine: only errors become Sentry
-        // events, and no other line travels along as a breadcrumb.
+        // events (without paths, see `privacy`), and no other line travels along as a breadcrumb.
         let sentry_layer = sentry_tracing::layer().event_filter(|metadata| {
             if *metadata.level() == tracing::Level::ERROR {
                 sentry_tracing::EventFilter::Event
