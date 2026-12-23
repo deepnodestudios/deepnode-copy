@@ -4,13 +4,13 @@
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject,
+    CreateEventW, OpenEventW, SetEvent, WaitForSingleObject,
     SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 
 const EVENT_NAME: windows::core::PCWSTR = w!("Local\\DeepNodeCopy_SuppressCopyHook");
 
-/// Holds the suppression event in the signaled state for its lifetime.
+/// Keeps the suppression event alive and signaled for its lifetime.
 pub struct CopyHookSuppression {
     handle: HANDLE,
 }
@@ -28,7 +28,7 @@ impl CopyHookSuppression {
 impl Drop for CopyHookSuppression {
     fn drop(&mut self) {
         unsafe {
-            let _ = ResetEvent(self.handle);
+            // Not reset: another process may still need it. The event ends with its last handle.
             let _ = CloseHandle(self.handle);
         }
     }
@@ -46,5 +46,21 @@ pub fn copy_hooks_suppressed() -> bool {
             }
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lasts_until_the_last_of_several_operations_ends() {
+        let first = CopyHookSuppression::activate().unwrap();
+        let second = CopyHookSuppression::activate().unwrap();
+        assert!(copy_hooks_suppressed());
+        drop(first);
+        assert!(copy_hooks_suppressed(), "the second operation is still running");
+        drop(second);
+        assert!(!copy_hooks_suppressed());
     }
 }
