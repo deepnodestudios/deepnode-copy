@@ -10,6 +10,6 @@ pub use config::{TransferConfig, TransferMode, VerifyMode};
 pub use item::{FileItem, FileItemStatus};
 pub use stats::{TransferStats, SpeedCalculator};
 pub use events::EngineEvent;
-pub use scanner::FileScanner;
+pub use scanner::{FileScanner, FolderPair, FolderPlan};
 pub use on_finish::{OnFinishAction, OnFinishExecutor};
 pub use coordinator::TransferCoordinator;

@@ -19,6 +19,8 @@ interface CopyPasteModalProps {
   onSelectExplorer: () => void;
   onSelectDeepNodeCopy: () => void;
   mode?: "copy" | "move";
+  /** A transfer is running, so DeepNode Copy will start this one afterwards. */
+  willQueue?: boolean;
   lang?: Language;
   rememberChoice?: boolean;
   lastChoice?: string | null;
@@ -36,6 +38,7 @@ export const CopyPasteModal: React.FC<CopyPasteModalProps> = ({
   onSelectExplorer,
   onSelectDeepNodeCopy,
   mode = "copy",
+  willQueue = false,
   lang = "tr",
   rememberChoice = false,
   lastChoice = null,
@@ -75,7 +78,11 @@ export const CopyPasteModal: React.FC<CopyPasteModalProps> = ({
     {
       id: "deepnode-copy",
       title: t.appTitle,
-      subtitle: `${mode === "move" ? t.move : t.copy} (${t.directIo} & xxHash3)`,
+      subtitle: willQueue
+        ? lang === "tr"
+          ? "Sıraya eklenir, şu anki aktarım bitince başlar"
+          : "Added to the queue, starts after the current transfer"
+        : `${mode === "move" ? t.move : t.copy} (${t.directIo} & xxHash3)`,
       icon: (
         <Zap
           className={`w-6 h-6 flex-shrink-0 ${mode === "move" ? "text-emerald-400" : "text-indigo-400"}`}

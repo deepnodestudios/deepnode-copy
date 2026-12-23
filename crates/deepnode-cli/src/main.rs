@@ -183,8 +183,8 @@ async fn run_transfer(
     println!("--------------------------------------------------");
     println!("Scanning files...");
 
-    let items = FileScanner::scan(&sources, &destination)?;
-    if items.is_empty() {
+    let (items, folder_plan) = FileScanner::scan_with_folders(&sources, &destination)?;
+    if items.is_empty() && !folder_plan.creates_folders() {
         anyhow::bail!("No valid files found to transfer.");
     }
 
@@ -235,6 +235,7 @@ async fn run_transfer(
         cancel_flag,
     );
     coordinator.set_destination_dir(destination.clone());
+    coordinator.set_folder_plan(folder_plan);
 
     // Event printing task
     let printer_handle = tokio::spawn(async move {

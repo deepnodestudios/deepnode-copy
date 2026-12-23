@@ -1407,7 +1407,9 @@ fn test_scanner_replicates_empty_directory() {
     let dst_dir = dir.path().join("dest_folder");
 
     let sources = vec![src_dir.to_string_lossy().to_string()];
-    let items = FileScanner::scan(&sources, &dst_dir).unwrap();
+    let (items, plan) = FileScanner::scan_with_folders(&sources, &dst_dir).unwrap();
+    assert!(!dst_dir.exists(), "scanning must not write to the destination");
+    plan.create_empty_dirs().unwrap();
 
     // No files to transfer, but destination empty directory should have been created
     assert_eq!(items.len(), 0);
@@ -1922,3 +1924,176 @@ async fn test_vss_locked_file_clean_error_reporting_and_isolation() {
 
 
 
+
+fn run_folder_transfer(
+    sources: &[std::path::PathBuf],
+    dst: &std::path::Path,
+    config: deepnode_core::engine::config::TransferConfig,
+) -> deepnode_core::engine::stats::TransferStats {
+    use deepnode_core::engine::coordinator::TransferCoordinator;
+    use deepnode_core::engine::scanner::FileScanner;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let sources: Vec<String> = sources.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    let (items, plan) = FileScanner::scan_with_folders(&sources, dst).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut coordinator = TransferCoordinator::new(
+        config,
+        items,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    coordinator.set_destination_dir(dst.to_path_buf());
+    coordinator.set_folder_plan(plan);
+    tokio::runtime::Runtime::new().unwrap().block_on(coordinator.run()).unwrap()
+}
+
+#[test]
+fn test_move_folder_removes_emptied_source_tree() {
+    use deepnode_core::engine::config::{TransferConfig, TransferMode};
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("Folder");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(src.join("a/b")).unwrap();
+    std::fs::create_dir_all(src.join("empty")).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("a/b/f.txt"), "data").unwrap();
+
+    let stats = run_folder_transfer(
+        &[src.clone()],
+        &dst,
+        TransferConfig { mode: TransferMode::Move, ..Default::default() },
+    );
+    assert_eq!(stats.completed_files, 1);
+    assert!(!src.exists(), "an emptied source folder must not stay behind after a move");
+    assert_eq!(std::fs::read_to_string(dst.join("Folder/a/b/f.txt")).unwrap(), "data");
+    assert!(dst.join("Folder/empty").is_dir());
+}
+
+#[test]
+fn test_move_folder_keeps_source_of_skipped_files() {
+    use deepnode_core::conflict::policy::ConflictPolicy;
+    use deepnode_core::engine::config::{TransferConfig, TransferMode};
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("Folder");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(src.join("moved")).unwrap();
+    std::fs::create_dir_all(src.join("kept")).unwrap();
+    std::fs::create_dir_all(dst.join("Folder/kept")).unwrap();
+    std::fs::write(src.join("moved/f.txt"), "1").unwrap();
+    std::fs::write(src.join("kept/f.txt"), "new").unwrap();
+    std::fs::write(dst.join("Folder/kept/f.txt"), "old").unwrap();
+
+    run_folder_transfer(
+        &[src.clone()],
+        &dst,
+        TransferConfig {
+            mode: TransferMode::Move,
+            conflict_policy: ConflictPolicy::SkipAll,
+            ..Default::default()
+        },
+    );
+    assert_eq!(std::fs::read_to_string(src.join("kept/f.txt")).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(dst.join("Folder/kept/f.txt")).unwrap(), "old");
+    assert!(!src.join("moved").exists());
+}
+
+#[test]
+fn test_empty_folder_transfer_succeeds() {
+    use deepnode_core::engine::config::{TransferConfig, TransferMode};
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("Empty");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+
+    let stats = run_folder_transfer(&[src.clone()], &dst, TransferConfig::default());
+    assert_eq!(stats.overall_percentage, 100.0);
+    assert!(src.is_dir() && dst.join("Empty").is_dir());
+
+    run_folder_transfer(
+        &[src.clone()],
+        &dst,
+        TransferConfig { mode: TransferMode::Move, ..Default::default() },
+    );
+    assert!(!src.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_unanswered_conflict_waits_for_the_user() {
+    use deepnode_core::conflict::policy::ConflictPolicy;
+    use deepnode_core::engine::config::TransferConfig;
+    use deepnode_core::engine::coordinator::TransferCoordinator;
+    use deepnode_core::engine::events::ConflictResolutionChoice;
+    use deepnode_core::engine::scanner::FileScanner;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("f.txt");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(&src, "new").unwrap();
+    std::fs::write(dst.join("f.txt"), "old").unwrap();
+
+    let items = FileScanner::scan(&[src.to_string_lossy().to_string()], &dst).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let hook = Arc::new(tokio::sync::Mutex::new(None));
+    let mut coordinator = TransferCoordinator::new(
+        TransferConfig { conflict_policy: ConflictPolicy::AskUser, ..Default::default() },
+        items,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    coordinator.set_conflict_hook(Arc::clone(&hook));
+    let handle = tokio::spawn(async move { coordinator.run().await });
+
+    // Paused clock: this passes ten minutes of transfer time instantly.
+    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    assert!(!handle.is_finished(), "an unanswered conflict must not be skipped");
+
+    let answer = hook.lock().await.take().expect("question still open");
+    let _ = answer.send(ConflictResolutionChoice { action: "overwrite".into(), apply_to_all: false });
+    assert_eq!(handle.await.unwrap().unwrap().completed_files, 1);
+    assert_eq!(std::fs::read_to_string(dst.join("f.txt")).unwrap(), "new");
+}
+
+#[test]
+fn test_move_inside_a_volume_renames_the_file() {
+    use deepnode_core::engine::config::{TransferConfig, TransferMode};
+    use deepnode_core::io::win32_file::Win32FileHandle;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+
+    fn file_id(path: &std::path::Path) -> (u32, u32) {
+        let handle = Win32FileHandle::open_read(path, false, false).unwrap();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle.raw(), &mut info).unwrap() };
+        (info.nFileIndexHigh, info.nFileIndexLow)
+    }
+
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("f.bin");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(&src, vec![7u8; 4096]).unwrap();
+    let id = file_id(&src);
+
+    let stats = run_folder_transfer(
+        &[src.clone()],
+        &dst,
+        TransferConfig { mode: TransferMode::Move, ..Default::default() },
+    );
+    assert_eq!((stats.completed_files, stats.overall_percentage), (1, 100.0));
+    assert!(!src.exists());
+    assert_eq!(file_id(&dst.join("f.bin")), id, "the same file must have been renamed, not copied");
+}
+
+#[test]
+fn test_named_stream_support_is_detected() {
+    let dir = tempdir().unwrap();
+    // The temp directory lives on NTFS.
+    assert!(deepnode_core::metadata::ads::AdsManager::supports_named_streams(dir.path()));
+}

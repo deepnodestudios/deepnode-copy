@@ -31,30 +31,40 @@ impl Drop for DeepNodeCopyHook {
     }
 }
 
-/// CopyHook sometimes receives the final folder path (destination\foldername) for
-/// folder operations. If that path does not exist yet and its leaf matches the source
-/// leaf, the actual destination directory is its parent. Using the raw value would
-/// create a duplicated nesting level.
+/// The hook receives the final folder path (destination\foldername), whether or not that folder
+/// already exists, so the directory to copy into is its parent. Using the raw value would create a
+/// duplicated nesting level (destination\foldername\foldername).
 fn resolve_copyhook_destination(sources: &[String], dest: &Path) -> PathBuf {
-    if dest.is_dir() {
-        return dest.to_path_buf();
-    }
-
     let trimmed = dest.to_string_lossy();
     let candidate = PathBuf::from(trimmed.trim_end_matches(['\\', '/']));
-    if sources.len() == 1 {
-        let src = Path::new(&sources[0]);
-        if let (Some(src_name), Some(dest_name)) = (src.file_name(), candidate.file_name()) {
-            if src_name.eq_ignore_ascii_case(dest_name) {
-                if let Some(parent) = candidate.parent() {
-                    if parent.is_dir() {
-                        return parent.to_path_buf();
-                    }
-                }
+    if let [source] = sources {
+        if let (Some(src_name), Some(dest_name), Some(parent)) =
+            (Path::new(source).file_name(), candidate.file_name(), candidate.parent())
+        {
+            if same_text(src_name, dest_name) && parent.is_dir() {
+                return parent.to_path_buf();
             }
         }
     }
+    if dest.is_dir() {
+        return dest.to_path_buf();
+    }
     candidate
+}
+
+/// True when a folder is being duplicated next to itself. Explorer passes the source itself as the
+/// destination and picks the new name ("X - Copy") afterwards; other callers pass the new name.
+fn is_duplicate_in_place(source: &Path, dest: &Path) -> bool {
+    let (Some(src_parent), Some(dest_parent)) = (source.parent(), dest.parent()) else {
+        return false;
+    };
+    same_text(src_parent.as_os_str(), dest_parent.as_os_str())
+        && (same_text(source.as_os_str(), dest.as_os_str()) || !dest.exists())
+}
+
+/// Case-insensitive path comparison that also covers non-ASCII letters.
+fn same_text(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 impl ICopyHookW_Impl for DeepNodeCopyHook_Impl {
@@ -68,7 +78,7 @@ impl ICopyHookW_Impl for DeepNodeCopyHook_Impl {
         pszdestfile: &PCWSTR,
         _dwdestsattribs: u32,
     ) -> u32 {
-        const IDYES: u32 = 1;
+        const IDYES: u32 = 6;
         const IDCANCEL: u32 = 2;
 
         // wfunc: FO_MOVE = 1, FO_COPY = 2
@@ -107,17 +117,30 @@ impl ICopyHookW_Impl for DeepNodeCopyHook_Impl {
             return IDYES;
         }
 
-        // CopyHook may pass multiple sources as a semicolon-separated list.
-        let sources: Vec<String> = src_str
-            .split(';')
-            .map(|s| s.trim().trim_matches('"').to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        // Explorer calls the hook once per folder. ';' is a legal character in folder names, so
+        // the value is only treated as a list when it is not itself an existing path.
+        let whole = src_str.trim().trim_matches('"');
+        let sources: Vec<String> = if Path::new(whole).exists() {
+            vec![whole.to_string()]
+        } else {
+            src_str
+                .split(';')
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
         if sources.is_empty() {
             return IDYES;
         }
 
-        let resolved_dest = resolve_copyhook_destination(&sources, Path::new(dest_str.trim_matches('"')));
+        // Duplicating a folder next to itself is Explorer's job; we would refuse source == target.
+        let raw_dest = Path::new(dest_str.trim_matches('"'));
+        if sources.iter().any(|src| is_duplicate_in_place(Path::new(src), raw_dest)) {
+            crate::util::log_shell("CopyCallback: folder duplicated in place, leaving to Explorer");
+            return IDYES;
+        }
+
+        let resolved_dest = resolve_copyhook_destination(&sources, raw_dest);
         let mode = if wfunc == 1 { "move" } else { "copy" };
 
         // A move inside one volume is an instant rename; Explorer does it better than
@@ -232,5 +255,33 @@ impl CopyHookHandler {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(src: &Path, dest: &Path) -> PathBuf {
+        resolve_copyhook_destination(&[src.to_string_lossy().into_owned()], dest)
+    }
+
+    #[test]
+    fn destination_is_the_parent_of_the_final_folder() {
+        let dir = std::env::temp_dir().join(format!("dn_hook_{}", std::process::id()));
+        let (src, dst) = (dir.join("src").join("Folder"), dir.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        assert_eq!(resolve(&src, &dst.join("Folder")), dst);
+        // A folder of that name already exists there: still merge into it, do not nest.
+        std::fs::create_dir_all(dst.join("Folder")).unwrap();
+        assert_eq!(resolve(&src, &dst.join("folder")), dst);
+        assert_eq!(resolve(&src, &dst), dst);
+
+        assert!(is_duplicate_in_place(&src, &src));
+        assert!(is_duplicate_in_place(&src, &dir.join("src").join("Folder - Copy")));
+        assert!(!is_duplicate_in_place(&src, &dst.join("Folder")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

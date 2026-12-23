@@ -93,6 +93,15 @@ export interface LaunchArgs {
   on_finish?: string;
 }
 
+/** A copy or move the user requested: awaiting a choice in the popup, or queued. */
+export interface TransferJob {
+  id: number;
+  sources: string[];
+  destination: string;
+  mode: "copy" | "move";
+  conflictPolicy?: string;
+}
+
 export type TransferStatus = "idle" | "scanning" | "transferring" | "paused" | "completed" | "canceled" | "failed";
 
 export interface StartTransferResult {

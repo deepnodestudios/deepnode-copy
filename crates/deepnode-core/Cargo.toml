@@ -25,5 +25,6 @@ windows = { workspace = true }
 walkdir = "2.5"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.13"
 uuid = { workspace = true }

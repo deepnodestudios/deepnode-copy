@@ -2,8 +2,8 @@ use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
-    WIN32_FIND_STREAM_DATA,
+    FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetVolumeInformationW,
+    GetVolumePathNameW, WIN32_FIND_STREAM_DATA,
 };
 use crate::error::Result;
 use crate::io::win32_file::Win32FileHandle;
@@ -60,9 +60,37 @@ impl AdsManager {
         streams
     }
 
+    /// Whether the volume holding `path` can store alternate data streams. FAT32, exFAT and many
+    /// cloud drives cannot. Unknown volumes count as capable, so a real failure is reported.
+    pub fn supports_named_streams(path: &Path) -> bool {
+        const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
+        let wide = Win32FileHandle::to_wide_path(path);
+        let mut root = vec![0u16; 1024];
+        let mut flags = 0u32;
+        unsafe {
+            if GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root).is_err() {
+                return true;
+            }
+            if GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, Some(&mut flags), None)
+                .is_err()
+            {
+                return true;
+            }
+        }
+        flags & FILE_NAMED_STREAMS != 0
+    }
+
     /// Copies all alternate data streams from source file to destination file.
     pub fn copy_alternate_streams(src: &Path, dst: &Path) -> Result<()> {
-        let streams = Self::list_streams(src);
+        let mut streams = Self::list_streams(src);
+        if !streams.is_empty() && !Self::supports_named_streams(dst) {
+            // The "downloaded from the internet" mark cannot exist there, exactly as with
+            // Explorer. Treating it as a failure would keep every downloaded file from being
+            // moved to a USB stick.
+            streams.retain(|s| {
+                !s.name.starts_with(":Zone.Identifier") && !s.name.starts_with(":SmartScreen")
+            });
+        }
         for stream in streams {
             // Stream names typically come formatted as ":StreamName:$DATA"
             // To access stream: "C:\path\file.txt:StreamName"

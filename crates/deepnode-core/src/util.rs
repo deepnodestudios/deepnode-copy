@@ -122,6 +122,11 @@ pub fn resolve_star_path(path: &Path) -> StarPathResolution {
         }
     }
 
+    // A list of paths is never this large; reading such a file whole could exhaust memory.
+    if std::fs::metadata(&clean).map(|m| m.len() > 16 * 1024 * 1024).unwrap_or(false) {
+        return StarPathResolution::SingleSource(clean);
+    }
+
     // Check if file contains null bytes (binary file without extension or unrecognized extension)
     if let Ok(bytes) = std::fs::read(&clean) {
         if bytes.is_empty() {

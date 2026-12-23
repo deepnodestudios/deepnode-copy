@@ -4,6 +4,22 @@ use crate::error::{Result, TransferError};
 
 pub struct VssManager;
 
+fn vssadmin() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("vssadmin");
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW: no console flashing over the app
+    cmd
+}
+
+/// A snapshot that existed before (e.g. a restore point) may hold an outdated version of the
+/// file. It may only stand in for the locked file when size and modification time still agree.
+fn same_version(snapshot: &Path, live: &Path) -> bool {
+    match (std::fs::metadata(snapshot), std::fs::metadata(live)) {
+        (Ok(s), Ok(l)) => s.len() == l.len() && s.modified().ok() == l.modified().ok(),
+        _ => false,
+    }
+}
+
 /// A shadow-copy path resolved for one file. Snapshots created by DeepNode are
 /// deleted by their shadow ID when this lease is dropped; pre-existing snapshots
 /// are never deleted.
@@ -21,7 +37,7 @@ impl ResolvedShadow {
 impl Drop for ResolvedShadow {
     fn drop(&mut self) {
         if let Some(id) = self.cleanup_id.take() {
-            let output = std::process::Command::new("vssadmin")
+            let output = vssadmin()
                 .args(["delete", "shadows", &format!("/shadow={}", id), "/quiet"])
                 .output();
             match output {
@@ -71,7 +87,7 @@ impl VssManager {
     /// Attempts to query shadow copies specifically belonging to the given drive letter.
     pub fn get_shadow_devices_for_drive(drive_letter: char) -> Vec<String> {
         let drive_arg = format!("/for={}:", drive_letter);
-        if let Ok(output) = std::process::Command::new("vssadmin")
+        if let Ok(output) = vssadmin()
             .args(["list", "shadows", &drive_arg])
             .output()
         {
@@ -88,7 +104,7 @@ impl VssManager {
     /// Returns the shadow device path and its shadow-copy ID (when parseable).
     pub fn create_shadow_for_drive(drive_letter: char) -> Result<(String, Option<String>)> {
         let drive_arg = format!("/for={}:", drive_letter);
-        let output = std::process::Command::new("vssadmin")
+        let output = vssadmin()
             .args(["create", "shadow", &drive_arg])
             .output()
             .map_err(|e| TransferError::Vss(format!("Failed to invoke vssadmin: {}", e)))?;
@@ -122,7 +138,7 @@ impl VssManager {
                 for shadow_dev in existing_devices {
                     let shadow_file = format!("{}{}", shadow_dev, relative_part);
                     let candidate = PathBuf::from(&shadow_file);
-                    if candidate.exists() {
+                    if same_version(&candidate, original_path) {
                         info!("Found existing verified VSS shadow copy for locked file: {:?}", candidate);
                         return Ok(ResolvedShadow {
                             path: candidate,

@@ -165,6 +165,9 @@ pub fn log_shell(msg: &str) {
         let dir = PathBuf::from(&appdata).join("DeepNodeCopy");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("shell.log");
+        if std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
+            let _ = std::fs::rename(&path, dir.join("shell.old.log"));
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             use std::io::Write;
             let _ = writeln!(f, "[{}] [PID:{}] {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), std::process::id(), msg);

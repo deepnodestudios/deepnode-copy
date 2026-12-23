@@ -10,6 +10,7 @@ use crate::conflict::resolver::ConflictResolver;
 use crate::engine::config::{TransferConfig, TransferMode, VerifyMode};
 use crate::engine::events::{ConflictInfo, ConflictResolutionChoice, EngineEvent};
 use crate::engine::item::{FileItem, FileItemStatus};
+use crate::engine::scanner::FolderPlan;
 use crate::engine::stats::{SpeedCalculator, TransferStats};
 use crate::error::{Result, TransferError};
 use crate::hash::hasher::MultiHasher;
@@ -52,6 +53,73 @@ fn available_space_for_path(path: &Path) -> Option<u64> {
     Some(free_to_caller)
 }
 
+/// Space the transfer needs at most, given what is already at the destination. Only consulted
+/// when the plain total does not fit: files a policy will skip must not block the rest.
+fn required_space(items: &[FileItem], policy: ConflictPolicy, renames_on_volume: bool) -> u64 {
+    let mut growth: u64 = 0;
+    let mut largest_replacement: u64 = 0;
+    for item in items {
+        if renames_on_volume && same_volume(&item.src_path, &item.dst_path) {
+            continue;
+        }
+        match std::fs::metadata(&item.dst_path) {
+            Ok(existing) => match policy {
+                ConflictPolicy::Skip | ConflictPolicy::SkipAll => {}
+                ConflictPolicy::AutoRename => growth += item.size,
+                _ => {
+                    // The old file stays until its replacement is complete.
+                    growth += item.size.saturating_sub(existing.len());
+                    largest_replacement = largest_replacement.max(item.size);
+                }
+            },
+            Err(_) => growth += item.size,
+        }
+    }
+    growth.saturating_add(largest_replacement)
+}
+
+/// True when both paths name the same drive letter or network share.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let key = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                Some((d as char).to_ascii_lowercase().to_string())
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some(format!(
+                r"\\{}\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    matches!((key(a), key(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Errors that a retry cannot fix; repeating the copy would only waste time and writes.
+fn is_permanent_error(err: &TransferError) -> bool {
+    // WRITE_PROTECT, HANDLE_DISK_FULL, DISK_FULL, INVALID_NAME, FILE_TOO_LARGE
+    matches!(err, TransferError::Win32 { code: 19 | 39 | 112 | 123 | 223, .. })
+}
+
+/// Explains the FAT32 file size limit, which Windows reports as a full disk.
+fn explain_error(err: TransferError, file_size: u64) -> TransferError {
+    match err {
+        TransferError::Win32 { code: code @ (39 | 112 | 223), message } if file_size >= u32::MAX as u64 => {
+            TransferError::Win32 {
+                code,
+                message: format!(
+                    "{} — Hedef FAT32 ise tek dosya 4 GB'ı geçemez (exFAT veya NTFS gerekir)",
+                    message
+                ),
+            }
+        }
+        other => other,
+    }
+}
+
 fn delete_source_after_move(src_path: &Path) -> std::io::Result<()> {
     if !src_path.exists() {
         return Ok(());
@@ -85,6 +153,7 @@ pub struct TransferCoordinator {
     skipped_ids: Option<Arc<std::sync::Mutex<std::collections::HashSet<u64>>>>,
     conflict_hook: Option<Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<ConflictResolutionChoice>>>>>,
     destination_dir: Option<std::path::PathBuf>,
+    folder_plan: FolderPlan,
 }
 
 impl TransferCoordinator {
@@ -105,6 +174,7 @@ impl TransferCoordinator {
             skipped_ids: None,
             conflict_hook: None,
             destination_dir: None,
+            folder_plan: FolderPlan::default(),
         }
     }
 
@@ -126,6 +196,11 @@ impl TransferCoordinator {
 
     pub fn set_destination_dir(&mut self, dest: std::path::PathBuf) {
         self.destination_dir = Some(dest);
+    }
+
+    /// Empty directories to create and, for a move, source trees to remove at the end.
+    pub fn set_folder_plan(&mut self, plan: FolderPlan) {
+        self.folder_plan = plan;
     }
 
     pub fn cleanup_cancelled_item(&self, dst_path: &Path) -> bool {
@@ -170,16 +245,25 @@ impl TransferCoordinator {
 
         if let Some(dest) = self.destination_dir.as_deref() {
             if let Some(available) = available_space_for_path(dest) {
-                if total_bytes > available {
+                let required = if total_bytes > available {
+                    required_space(
+                        &self.items,
+                        self.config.conflict_policy,
+                        self.config.mode == TransferMode::Move,
+                    )
+                } else {
+                    total_bytes
+                };
+                if required > available {
                     error!(
                         "Not enough free space on destination {:?}: required {}, available {}",
-                        dest, total_bytes, available
+                        dest, required, available
                     );
                     let err = TransferError::DiskFull {
-                        required: total_bytes,
+                        required,
                         available,
                     };
-                    let _ = self.event_tx.send(EngineEvent::TransferFailed(err.to_string()));
+                    // The caller reports the returned error; an event here would show it twice.
                     return Err(err);
                 }
             }
@@ -198,6 +282,8 @@ impl TransferCoordinator {
             total_bytes,
             ..Default::default()
         };
+
+        self.folder_plan.create_empty_dirs()?;
 
         let mut speed_calc = SpeedCalculator::new(3.0);
         let copier = FileCopier::new(self.config.buffer_size, self.config.direct_io);
@@ -320,17 +406,11 @@ impl TransferCoordinator {
 
                         let _ = self.event_tx.send(EngineEvent::ConflictDetected(conflict_info));
 
-                        // Wait for response from frontend, cancellation, or timeout
-                        let conflict_timeout = Duration::from_secs(self.config.retry_timeout_secs.max(30));
+                        // Wait for the user's answer or cancellation. There is deliberately no
+                        // timeout: skipping the file while the user is away would leave the old
+                        // version in place without anyone noticing.
                         let choice_res = tokio::select! {
                             res = rx => res.ok(),
-                            _ = tokio::time::sleep(conflict_timeout) => {
-                                warn!("Conflict resolution timed out after {:?} for file {:?}", conflict_timeout, item.dst_path);
-                                Some(ConflictResolutionChoice {
-                                    action: "skip".to_string(),
-                                    apply_to_all: false,
-                                })
-                            }
                             _ = async {
                                 loop {
                                     if self.cancel_flag.load(Ordering::SeqCst) {
@@ -383,7 +463,7 @@ impl TransferCoordinator {
                                     // Source is newer -> overwrite
                                 } else {
                                     item.status = FileItemStatus::Skipped;
-                                    stats.skipped_files += 1;
+                                    account_pre_copy_skip(&mut stats, item.size);
                                     let _ = self.event_tx.send(EngineEvent::FileSkipped {
                                         item: item.clone(),
                                         reason: "Skipped: Target file is newer or same age".to_string(),
@@ -432,6 +512,34 @@ impl TransferCoordinator {
             });
             let _ = self.event_tx.send(EngineEvent::ProgressUpdated(stats.clone()));
 
+            // A move inside one volume is a rename: instant, and it needs no free space.
+            if self.config.mode == TransferMode::Move && same_volume(&item.src_path, &item.dst_path) {
+                if let Some(parent) = item.dst_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::rename(&item.src_path, &item.dst_path) {
+                    Ok(()) => {
+                        stats.transferred_bytes += item.size;
+                        stats.current_file_transferred = item.size;
+                        stats.completed_files += 1;
+                        if stats.total_bytes > 0 {
+                            stats.overall_percentage =
+                                (stats.transferred_bytes as f32 / stats.total_bytes as f32) * 100.0;
+                        }
+                        item.status = FileItemStatus::Completed;
+                        item.bytes_transferred = item.size;
+                        info!("File moved by rename: {}", item.src_path.display());
+                        let _ = self.event_tx.send(EngineEvent::FileCompleted(item.clone()));
+                        self.items[idx] = item;
+                        let _ = self.event_tx.send(EngineEvent::ProgressUpdated(stats.clone()));
+                        continue;
+                    }
+                    // Mounted folders put another volume behind the same letter, and a locked
+                    // file cannot be renamed; the regular copy handles both.
+                    Err(e) => info!("Rename not possible for {:?}, copying instead: {}", item.src_path, e),
+                }
+            }
+
             // Transfer single file with smart retry loop
             let copy_started = Instant::now();
             let copy_result = self.copy_with_retry(&mut item, &copier, &mut stats, &mut speed_calc).await;
@@ -453,7 +561,8 @@ impl TransferCoordinator {
                     // Same as cancellation: only the copier's temporary file is removed.
                     item.status = FileItemStatus::Skipped;
                     self.items[idx] = item.clone();
-                    stats.skipped_files += 1;
+                    // Its bytes were never added to transferred_bytes, so drop it from the totals.
+                    account_pre_copy_skip(&mut stats, item.size);
                     let _ = self.event_tx.send(EngineEvent::FileSkipped {
                         item: item.clone(),
                         reason: "Skipped by user".to_string(),
@@ -762,6 +871,13 @@ impl TransferCoordinator {
             return Err(TransferError::Canceled);
         }
 
+        if self.config.mode == TransferMode::Move {
+            self.folder_plan.remove_emptied_sources();
+        }
+        if stats.total_bytes == 0 {
+            stats.overall_percentage = 100.0;
+        }
+
         info!("TransferCoordinator completed: completed={}, skipped={}, failed={}, total_transferred={}", stats.completed_files, stats.skipped_files, stats.failed_files, stats.transferred_bytes);
         let _ = self.event_tx.send(EngineEvent::TransferCompleted(stats.clone()));
         Ok(stats)
@@ -777,7 +893,8 @@ impl TransferCoordinator {
     ) -> Result<(u64, std::path::PathBuf, Option<ResolvedShadow>)> {
         let max_retries = self.config.retry_count;
         let timeout_duration = Duration::from_secs(self.config.retry_timeout_secs);
-        let start_time = Instant::now();
+        // Counted from the first failure: a long copy must not use up its own retry time.
+        let mut first_failure: Option<Instant> = None;
 
         let mut attempt = 0;
         let mut actual_src_path = item.src_path.clone();
@@ -912,14 +1029,19 @@ impl TransferCoordinator {
                         }
                         Err(e) => warn!("VSS shadow copy unavailable: {}", e),
                     }
-                    if attempt >= max_retries || start_time.elapsed() >= timeout_duration {
+                    let failing_since = *first_failure.get_or_insert_with(Instant::now);
+                    if attempt >= max_retries || failing_since.elapsed() >= timeout_duration {
                         return Err(TransferError::FileLocked);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(err) => {
-                    if attempt >= max_retries || start_time.elapsed() >= timeout_duration {
-                        return Err(err);
+                    let failing_since = *first_failure.get_or_insert_with(Instant::now);
+                    if is_permanent_error(&err)
+                        || attempt >= max_retries
+                        || failing_since.elapsed() >= timeout_duration
+                    {
+                        return Err(explain_error(err, item.size));
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -970,4 +1092,54 @@ fn account_pre_copy_skip(stats: &mut TransferStats, size: u64) {
     } else {
         ((stats.transferred_bytes as f32 / stats.total_bytes as f32) * 100.0).min(100.0)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn item(id: u64, src: PathBuf, dst: PathBuf, size: u64) -> FileItem {
+        let name = PathBuf::from(src.file_name().unwrap());
+        FileItem::new(id, src, dst, name, size)
+    }
+
+    #[test]
+    fn required_space_ignores_files_that_will_be_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.bin");
+        std::fs::write(&existing, vec![0u8; 100]).unwrap();
+        let items = vec![
+            item(1, PathBuf::from(r"Q:\existing.bin"), existing, 150),
+            item(2, PathBuf::from(r"Q:\new.bin"), dir.path().join("new.bin"), 40),
+        ];
+        assert_eq!(required_space(&items, ConflictPolicy::SkipAll, false), 40);
+        assert_eq!(required_space(&items, ConflictPolicy::AutoRename, false), 190);
+        // Growth of the replaced file plus room for its replacement, plus the new file.
+        assert_eq!(required_space(&items, ConflictPolicy::OverwriteAll, false), 50 + 40 + 150);
+    }
+
+    #[test]
+    fn required_space_is_zero_for_moves_inside_a_volume() {
+        let items = vec![item(1, PathBuf::from(r"C:\a\x"), PathBuf::from(r"c:\b\x"), 500)];
+        assert_eq!(required_space(&items, ConflictPolicy::AskUser, true), 0);
+        assert_eq!(required_space(&items, ConflictPolicy::AskUser, false), 500);
+    }
+
+    #[test]
+    fn same_volume_compares_drives_and_shares() {
+        assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b")));
+        assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));
+        assert!(same_volume(Path::new(r"\\srv\share\a"), Path::new(r"\\SRV\Share\b")));
+        assert!(!same_volume(Path::new(r"\\srv\one\a"), Path::new(r"\\srv\two\a")));
+    }
+
+    #[test]
+    fn full_disk_is_not_retried_and_names_the_fat32_limit() {
+        let err = TransferError::Win32 { code: 112, message: "full".into() };
+        assert!(is_permanent_error(&err));
+        assert!(!is_permanent_error(&TransferError::Win32 { code: 64, message: "net".into() }));
+        assert!(!explain_error(err.clone(), 1024).to_string().contains("FAT32"));
+        assert!(explain_error(err, 5 << 30).to_string().contains("FAT32"));
+    }
 }

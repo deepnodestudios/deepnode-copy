@@ -89,13 +89,13 @@ export const VerifyModal: React.FC<VerifyModalProps> = ({ isOpen, onClose, lang 
         <div className="flex flex-col gap-3 text-xs">
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-neutral-400">Target File Path</label>
+              <label className="text-neutral-400">{lang === "tr" ? "Dosya Yolu" : "Target File Path"}</label>
               <button
                 type="button"
                 onClick={handleBrowseFile}
                 className="flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 cursor-pointer"
               >
-                Browse...
+                {lang === "tr" ? "Gözat..." : "Browse..."}
               </button>
             </div>
             <input
@@ -114,7 +114,7 @@ export const VerifyModal: React.FC<VerifyModalProps> = ({ isOpen, onClose, lang 
                 onClick={handlePasteClipboard}
                 className="flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
               >
-                <Clipboard className="w-3 h-3" /> Paste Clipboard
+                <Clipboard className="w-3 h-3" /> {lang === "tr" ? "Panodan Yapıştır" : "Paste Clipboard"}
               </button>
             </div>
             <input

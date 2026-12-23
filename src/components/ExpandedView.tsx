@@ -1079,10 +1079,10 @@ export const ExpandedView: React.FC<ExpandedViewProps> = ({
               >
                 <div data-tauri-drag-region="deep" className="flex flex-col min-w-0 flex-1 pr-4">
                   <h2 data-tauri-drag-region="deep" className="text-base font-bold text-white tracking-tight truncate">
-                    Active Batch: {activeBatchName}
+                    {lang === "tr" ? "Aktarım" : "Active Batch"}: {activeBatchName}
                   </h2>
                   <div data-tauri-drag-region="deep" className="text-xs text-slate-400 font-mono mt-0.5 truncate">
-                    Destination: {destination || (lang === "tr" ? "Seçilmedi" : "Not Selected")} • Direct I/O: {directIo ? "Active" : "Standard"}
+                    {lang === "tr" ? "Hedef" : "Destination"}: {destination || (lang === "tr" ? "Seçilmedi" : "Not Selected")} • Direct I/O: {directIo ? (lang === "tr" ? "Açık" : "Active") : (lang === "tr" ? "Kapalı" : "Standard")}
                   </div>
                 </div>
 

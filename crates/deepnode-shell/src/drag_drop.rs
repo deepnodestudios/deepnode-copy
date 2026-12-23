@@ -161,8 +161,12 @@ impl IContextMenu_Impl for DeepNodeDragDropHandler_Impl {
                 }
             }
 
+            // Pasting files into their own folder means "make a duplicate" ("X - Copy"), which
+            // Explorer does and a copy tool would refuse as source == destination.
+            let in_place = srcs.iter().all(|s| is_same_dir(s.parent(), &target));
+
             let (mode, take_over_eligible) = match explorer_default {
-                DDIDM_COPY => (Some("copy"), true),
+                DDIDM_COPY => (Some("copy"), !in_place),
                 // Same-volume moves stay with Explorer (instant rename); still remember the
                 // intended mode in case the user explicitly picks our popup item.
                 DDIDM_MOVE => (Some("move"), !srcs.iter().all(|s| same_volume(s, &target))),
@@ -306,6 +310,11 @@ impl IPersist_Impl for DeepNodeDragDropHandler_Impl {
     fn GetClassID(&self) -> windows_core::Result<windows_core::GUID> {
         Ok(CLSID_DEEPNODE_DRAGDROP)
     }
+}
+
+fn is_same_dir(a: Option<&Path>, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    a.is_some_and(|a| norm(a) == norm(b))
 }
 
 /// Resolves a folder PIDL to a filesystem path, supporting long paths (> 260 characters).

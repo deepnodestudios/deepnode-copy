@@ -32,6 +32,13 @@ interface CompactViewProps {
   /** Shown instead of the speed while the current file is flushed or verified. */
   phaseLabel?: string | null;
   speedHistory: number[];
+  /** Jobs waiting for this transfer to finish. */
+  queuedJobs?: number;
+  /** Failures in jobs of this queue that already finished. */
+  queueFailures?: number;
+  /** Suppresses the auto-close countdown while there is more to do or to see. */
+  holdOpen?: boolean;
+  onClearQueue?: () => void;
   alwaysOnTop: boolean;
   directIo?: boolean;
   onToggleAlwaysOnTop: () => void;
@@ -53,6 +60,10 @@ export const CompactView: React.FC<CompactViewProps> = ({
   destination,
   status,
   phaseLabel,
+  queuedJobs = 0,
+  queueFailures = 0,
+  holdOpen = false,
+  onClearQueue,
   alwaysOnTop,
   directIo = false,
   onToggleAlwaysOnTop,
@@ -81,12 +92,12 @@ export const CompactView: React.FC<CompactViewProps> = ({
 
   React.useEffect(() => {
     // Never auto-close when files failed; the user must see and retry the errors.
-    if (status === "completed" && stats.failed_files === 0) {
+    if (status === "completed" && stats.failed_files === 0 && !holdOpen) {
       setAutoCloseRemaining(2.5);
     } else {
       setAutoCloseRemaining(null);
     }
-  }, [status, stats.failed_files]);
+  }, [status, stats.failed_files, holdOpen]);
 
   React.useEffect(() => {
     if (autoCloseRemaining === null) return;
@@ -233,10 +244,10 @@ export const CompactView: React.FC<CompactViewProps> = ({
 
         <div data-tauri-drag-region="deep" className="flex items-center justify-between text-[11px] font-mono text-slate-300">
           <span data-tauri-drag-region="deep">
-            Transferred: <strong data-tauri-drag-region="deep" className="text-white font-semibold">{transferredStr}</strong> / {totalStr} ({stats.overall_percentage.toFixed(0)}%)
+            {lang === "tr" ? "Aktarılan" : "Transferred"}: <strong data-tauri-drag-region="deep" className="text-white font-semibold">{transferredStr}</strong> / {totalStr} ({stats.overall_percentage.toFixed(0)}%)
           </span>
           <span data-tauri-drag-region="deep" className="text-slate-400">
-            ETA: <strong data-tauri-drag-region="deep" className="text-white font-semibold">{etaStr}</strong> (File {stats.completed_files} / {stats.total_files})
+            {lang === "tr" ? "Kalan" : "ETA"}: <strong data-tauri-drag-region="deep" className="text-white font-semibold">{etaStr}</strong> ({lang === "tr" ? "Dosya" : "File"} {stats.completed_files} / {stats.total_files})
           </span>
         </div>
       </div>
@@ -293,6 +304,8 @@ export const CompactView: React.FC<CompactViewProps> = ({
                   {stats.failed_files > 0
                     ? `⚠ ${lang === "tr" ? "Hatalarla Tamamlandı" : "Completed with Errors"} (${stats.failed_files})`
                     : `✔ ${lang === "tr" ? "Aktarım Tamamlandı" : "Transfer Completed"}`}
+                  {stats.failed_files === 0 && stats.skipped_files > 0 &&
+                    ` (${stats.skipped_files} ${lang === "tr" ? "atlandı" : "skipped"})`}
                 </span>
               </span>
               {autoCloseRemaining !== null && autoCloseRemaining > 0 && (
@@ -336,6 +349,23 @@ export const CompactView: React.FC<CompactViewProps> = ({
             </div>
           )}
         </div>
+
+        {queuedJobs > 0 ? (
+          <button
+            data-tauri-drag-region="false"
+            onClick={onClearQueue}
+            title={lang === "tr" ? "Sırayı temizlemek için tıklayın" : "Click to clear the queue"}
+            className="ml-auto mr-2 text-[11px] font-semibold text-sky-300 hover:text-rose-400 whitespace-nowrap cursor-pointer"
+          >
+            {lang === "tr" ? `Sırada ${queuedJobs} iş` : `${queuedJobs} queued`}
+          </button>
+        ) : (
+          queueFailures > 0 && (
+            <span className="ml-auto mr-2 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+              {lang === "tr" ? `Önceki işlerde ${queueFailures} hata` : `${queueFailures} earlier error(s)`}
+            </span>
+          )
+        )}
 
         <button
           data-tauri-drag-region="false"
