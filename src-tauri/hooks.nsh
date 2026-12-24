@@ -13,12 +13,54 @@
   Pop $0
 !macroend
 
+; $0 becomes 1 while DeepNode Copy copies, has jobs waiting, or shows a choice window. The app holds
+; these names for as long as that lasts, see src/signals.rs.
+!macro DN_LOOK_FOR_WORK
+  Push $1
+  StrCpy $0 0
+  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\DeepNodeCopy_TransferActive") p .r1'
+  ${If} $1 P<> 0
+    System::Call 'kernel32::CloseHandle(p r1)'
+    StrCpy $0 1
+  ${EndIf}
+  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\DeepNodeCopy_PopupWork") p .r1'
+  ${If} $1 P<> 0
+    System::Call 'kernel32::CloseHandle(p r1)'
+    StrCpy $0 1
+  ${EndIf}
+  Pop $1
+!macroend
+
+; Closes every DeepNode Copy, but none that is at work: a copy would end half-way. An update that
+; installs itself gives up then, before anything is changed; the app starts it again another time.
+!macro DN_STOP_APP
+  Push $0
+  Push $2
+  StrCpy $2 0
+  ${Do}
+    !insertmacro DN_LOOK_FOR_WORK
+    ${If} $0 = 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} $2 < 10
+      ; It may just be closing.
+      IntOp $2 $2 + 1
+      Sleep 500
+    ${ElseIf} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "DeepNode Copy ${U+015F}u anda dosya kopyal${U+0131}yor ya da bir se${U+00E7}im bekliyor. Bitince yeniden deneyin.$\r$\n$\r$\nDeepNode Copy is copying files or waiting for a choice. Try again when it is done." /SD IDCANCEL IDCANCEL`
+      Abort "DeepNode Copy is copying files."
+    ${EndIf}
+  ${Loop}
+  DetailPrint "Durduruluyor: Calisan DeepNode Copy surecleri..."
+  nsExec::Exec 'taskkill /F /IM deepnode-gui.exe /IM DeepNodeCopy.exe /IM "DeepNode Copy.exe"'
+  Pop $0 ; its exit code
+  Pop $2
+  Pop $0
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; Give the running app time to flush history/Sentry and exit cleanly after launching us.
   Sleep 2000
-  ; Terminate any remaining DeepNode Copy instances
-  DetailPrint "Durduruluyor: Calisan DeepNode Copy surecleri..."
-  nsExec::Exec 'taskkill /F /IM deepnode-gui.exe /IM DeepNodeCopy.exe /IM "DeepNode Copy.exe"'
+  !insertmacro DN_STOP_APP
 
   ; Move loaded shell extension DLLs aside so file copy is not blocked by Windows Explorer.
   !insertmacro DN_RETIRE_SHELL_DLL "$INSTDIR"
@@ -61,8 +103,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  DetailPrint "Durduruluyor: Calisan DeepNode Copy surecleri..."
-  nsExec::Exec 'taskkill /F /IM deepnode-gui.exe /IM DeepNodeCopy.exe /IM "DeepNode Copy.exe"'
+  !insertmacro DN_STOP_APP
 
   ; Unregister shell extension before removal
   IfFileExists "$INSTDIR\deepnode_shell.dll" 0 +2

@@ -9,7 +9,7 @@ use tauri::AppHandle;
 
 use crate::screens::{self, Screen};
 use crate::settings::TransferSettings;
-use crate::{log_engine, signals, AppState, TransferRequest};
+use crate::{details, log_engine, signals, AppState, TransferRequest};
 
 /// A copy or move that waits for its turn.
 #[derive(Clone, Debug)]
@@ -23,6 +23,15 @@ pub struct Job {
     pub settings: Option<TransferSettings>,
 }
 
+/// A new version the user wants now. Installing it ends the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// It came in the background and would be installed when the app closes.
+    Staged,
+    /// The user had it downloaded.
+    Downloaded,
+}
+
 #[derive(Default)]
 pub struct Jobs {
     waiting: VecDeque<Job>,
@@ -32,6 +41,8 @@ pub struct Jobs {
     canceling: bool,
     /// Arrived when the app was already closing: for the next process.
     late: Vec<Job>,
+    /// To be installed once everything is copied.
+    update: Option<Update>,
 }
 
 /// What the windows show of the queue.
@@ -82,6 +93,26 @@ impl Jobs {
 
     pub fn take_late(&mut self) -> Vec<Job> {
         std::mem::take(&mut self.late)
+    }
+
+    /// The user does not want the update right after the transfer any more, or it cannot be then.
+    pub fn put_off_update(&mut self) -> bool {
+        self.update.take().is_some()
+    }
+
+    pub fn update_waits(&self) -> bool {
+        self.update.is_some()
+    }
+
+    fn nothing_left(&self) -> bool {
+        self.waiting.is_empty() && !self.canceling
+    }
+
+    /// The update that can be installed now that a transfer is over. When files failed the user
+    /// has to see that, and decides about the update once more.
+    fn take_update(&mut self, went_well: bool) -> Option<Update> {
+        let went_well = went_well && self.failures == 0;
+        if self.nothing_left() { self.update.take().filter(|_| went_well) } else { None }
     }
 }
 
@@ -195,21 +226,72 @@ pub async fn ended(app: &AppHandle, state: &AppState) {
         }
         (transfer.status.clone(), transfer.stats.failed_files, transfer.error.take())
     };
-    let last = {
+    let (last, update, put_off) = {
         let mut jobs = state.jobs();
         match status.as_str() {
             "failed" => jobs.count_failures(1),
             "completed" => jobs.count_failures(failed_files),
             _ => {}
         }
+        let wanted = jobs.update_waits();
+        let update = jobs.take_update(status == "completed" && failed_files == 0);
         // Released under the queue's lock: a job added now sees either a busy app or this queue.
-        state.release_transfer();
-        jobs.waiting.is_empty() && !jobs.canceling
+        // For an update the engine stays reserved.
+        if update.is_none() {
+            state.release_transfer();
+        }
+        (jobs.nothing_left(), update, wanted && update.is_none() && !jobs.update_waits())
     };
+    if let Some(update) = update {
+        return change_over(app, state, update).await;
+    }
+    if put_off {
+        log_engine("the update is put off: not everything could be copied");
+        details::post(|details| details.about().put_off(details));
+    }
     if let Some(reason) = error.filter(|_| last) {
         screens::show_failure(state, reason);
     }
     start_next(app, state);
+}
+
+/// Installs an update, which ends the app. What is copied or waits for its turn comes first.
+pub fn install_update(app: &AppHandle, state: &AppState, update: Update) {
+    {
+        let mut jobs = state.jobs();
+        if !jobs.nothing_left() || !state.reserve() {
+            log_engine("the update waits until everything is copied");
+            jobs.update = Some(update);
+            return;
+        }
+    }
+    let (app, state) = (app.clone(), state.clone());
+    tauri::async_runtime::spawn(async move { change_over(&app, &state, update).await });
+}
+
+/// Ends the app for an update. The engine is reserved, so jobs that arrive have to wait: for the
+/// next process, or for this one if the installer does not start.
+async fn change_over(app: &AppHandle, state: &AppState, update: Update) {
+    details::post(|details| details.about().installs(details));
+    if update == Update::Downloaded {
+        // Checks the signature, which takes a moment.
+        let started = tauri::async_runtime::spawn_blocking(crate::install_app_update).await;
+        if let Err(reason) = started.unwrap_or_else(|e| Err(e.to_string())) {
+            log_engine(&format!("the update could not be installed: {reason}"));
+            details::post(move |details| details.about().show_install_error(details, reason));
+            state.release_transfer();
+            return start_next(app, state);
+        }
+    }
+    {
+        let mut jobs = state.jobs();
+        if state.closing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let waiting = std::mem::take(&mut jobs.waiting);
+        jobs.late.extend(waiting);
+    }
+    crate::finish_closing(app.clone(), state.clone()).await;
 }
 
 /// Cancels the running transfer. The next job follows; without one the app closes.
@@ -219,12 +301,16 @@ pub async fn cancel(app: &AppHandle, state: &AppState) {
     }
     crate::stop_transfer(state).await;
     // Decided in one step: a job arriving right now either starts here or in the next process.
-    let closes = {
+    let (update, closes) = {
         let mut jobs = state.jobs();
         jobs.canceling = false;
-        jobs.waiting.is_empty() && !state.closing.swap(true, Ordering::SeqCst)
+        let update = jobs.take_update(true).filter(|_| state.reserve());
+        let closes = update.is_none() && jobs.waiting.is_empty() && !state.closing.swap(true, Ordering::SeqCst);
+        (update, closes)
     };
-    if closes {
+    if let Some(update) = update {
+        change_over(app, state, update).await;
+    } else if closes {
         crate::finish_closing(app.clone(), state.clone()).await;
     } else {
         start_next(app, state);
@@ -292,6 +378,35 @@ mod tests {
         assert_eq!(jobs.waiting(), 0);
         assert_eq!(jobs.take_late().len(), 1);
         assert!(jobs.take_late().is_empty());
+    }
+
+    #[test]
+    fn an_update_waits_until_everything_is_copied() {
+        let mut jobs = Jobs { update: Some(Update::Staged), ..Default::default() };
+        jobs.add(job("b"), false, true);
+        assert_eq!(jobs.take_update(true), None, "another job is waiting");
+        jobs.waiting.clear();
+        jobs.canceling = true;
+        assert_eq!(jobs.take_update(true), None, "the canceled one is still being wound up");
+        jobs.canceling = false;
+        assert_eq!(jobs.take_update(true), Some(Update::Staged));
+        assert!(!jobs.update_waits(), "it is installed once");
+    }
+
+    #[test]
+    fn an_update_does_not_close_the_app_over_files_that_failed() {
+        let mut jobs = Jobs { update: Some(Update::Downloaded), ..Default::default() };
+        assert_eq!(jobs.take_update(false), None);
+        assert!(!jobs.update_waits(), "the user decides again");
+
+        let mut jobs = Jobs { update: Some(Update::Downloaded), ..Default::default() };
+        jobs.add(job("b"), false, true);
+        jobs.count_failures(2);
+        assert_eq!(jobs.take_update(true), None);
+        assert!(jobs.update_waits(), "nothing is decided before the last job");
+        jobs.waiting.clear();
+        assert_eq!(jobs.take_update(true), None, "an earlier job had failures");
+        assert!(!jobs.update_waits());
     }
 
     #[test]

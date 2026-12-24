@@ -240,9 +240,14 @@ impl AppState {
         self.busy.load(Ordering::SeqCst)
     }
 
+    /// Keeps transfers from starting until `release_transfer`.
+    pub fn reserve(&self) -> bool {
+        self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
     /// Reserves the engine. A pause or cancel from here on is meant for the new transfer.
     pub fn claim_transfer(&self) -> bool {
-        let claimed = self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        let claimed = self.reserve();
         if claimed {
             self.pause_flag.store(false, Ordering::SeqCst);
             self.cancel_flag.store(false, Ordering::SeqCst);
@@ -1021,10 +1026,13 @@ pub async fn finish_closing(app: AppHandle, state: AppState) {
         }
     }
 
+    // Nothing is copied here any more; an installer would wait for that.
+    signals::set(&state.transfer_signal, signals::TRANSFER_ACTIVE, false);
+
     // Apply any staged silent update on exit. The installer closes every running instance, so
     // it has to wait when another one is about to be started.
     #[cfg(target_os = "windows")]
-    if deferred.is_empty() {
+    if deferred.is_empty() && !INSTALLER_STARTED.load(Ordering::SeqCst) {
         apply_silent_update_on_exit();
     }
 
@@ -1606,9 +1614,15 @@ fn spawn_transfer_worker(
                             }
                         } else if signals::is_raised(signals::POPUP_WORK) {
                             log_engine("On-finish action skipped: a choice window or an Explorer copy is open");
-                        } else if let Err(err_msg) = OnFinishExecutor::execute(on_finish_action) {
-                            log_engine(&format!("CRITICAL: OnFinishExecutor error: {}", err_msg));
-                            tracing::error!("OnFinishExecutor error: {}", err_msg);
+                        } else {
+                            // An update is not for a moment when Windows shuts down or goes to sleep.
+                            if !matches!(on_finish_action, OnFinishAction::DoNothing) {
+                                state_for_worker.jobs().put_off_update();
+                            }
+                            if let Err(err_msg) = OnFinishExecutor::execute(on_finish_action) {
+                                log_engine(&format!("CRITICAL: OnFinishExecutor error: {}", err_msg));
+                                tracing::error!("OnFinishExecutor error: {}", err_msg);
+                            }
                         }
                     } else if current_worker_status == "failed" {
                         OnFinishExecutor::play_completion_sound(true);
@@ -2728,14 +2742,6 @@ async fn run_silent_update_background_service(state: AppState) {
     }
 }
 
-pub fn apply_staged_update_now() -> ! {
-    log_engine("the user applies the staged update: exiting");
-    #[cfg(target_os = "windows")]
-    apply_silent_update_on_exit();
-    flush_telemetry();
-    std::process::exit(0);
-}
-
 /// Downloads an update; `download_state` tells how it goes.
 pub async fn start_update_download(url: String) -> Result<(), String> {
     let parsed_url = validate_update_url(&url)?;
@@ -2849,7 +2855,10 @@ pub async fn start_update_download(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts the installer that was downloaded and ends the app.
+/// The update the user downloaded is being installed; one that came in the background is not needed.
+static INSTALLER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts the installer that was downloaded. The app has to end then, see `jobs::install_update`.
 pub fn install_app_update() -> Result<(), String> {
     let path = {
         let lock = UPDATE_INSTALLER_PATH.lock().map_err(|e| e.to_string())?;
@@ -2989,13 +2998,7 @@ pub fn install_app_update() -> Result<(), String> {
             }
         }
 
-        // Close current application cleanly so file can be overwritten or setup can proceed
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            flush_telemetry();
-            std::process::exit(0);
-        });
-
+        INSTALLER_STARTED.store(true, Ordering::SeqCst);
         Ok(())
     }
 

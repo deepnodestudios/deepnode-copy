@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tauri::async_runtime::spawn;
 
 use crate::details::{self, Details};
+use crate::jobs::{self, Update};
 use crate::ui::{AboutTexts, DetailsWindow, UpdateStep};
 use crate::{log_engine, Download, LatestReleaseInfo};
 
@@ -76,8 +77,13 @@ impl About {
         if self.looked_for_staged.get().elapsed() > Duration::from_secs(2) {
             self.look_for_staged(details);
         }
-        if details.window.get_update_step() != UpdateStep::Downloading {
-            return;
+        match details.window.get_update_step() {
+            UpdateStep::Downloading => {}
+            // Put off by something else than this page.
+            UpdateStep::Waiting if !details.state.jobs().update_waits() && !details.state.is_busy() => {
+                return self.put_off(details);
+            }
+            _ => return,
         }
         match crate::download_state() {
             Download::Idle => {}
@@ -89,18 +95,7 @@ impl About {
                 details.window.set_update_error(reason.into());
                 self.set_step(details, UpdateStep::DownloadFailed);
             }
-            Download::Ready => {
-                self.set_step(details, UpdateStep::Installing);
-                // Checks the signature, which takes a moment, and ends the app.
-                std::thread::spawn(|| {
-                    if let Err(e) = crate::install_app_update() {
-                        details::post(move |details| {
-                            details.window.set_update_error(e.into());
-                            details.window.set_update_step(UpdateStep::DownloadFailed);
-                        });
-                    }
-                });
-            }
+            Download::Ready => self.install(details, Update::Downloaded),
         }
     }
 
@@ -154,8 +149,38 @@ impl About {
     }
 
     pub fn install_staged(&self, details: &Details) {
+        self.install(details, Update::Staged);
+    }
+
+    /// Ends the app, but not before everything is copied.
+    fn install(&self, details: &Details, update: Update) {
+        // An answer of the server that is still under way would hide what happens now.
+        self.request.set(self.request.get() + 1);
+        jobs::install_update(&details.app, &details.state, update);
+        let waits = details.state.jobs().update_waits();
+        self.set_step(details, if waits { UpdateStep::Waiting } else { UpdateStep::Installing });
+    }
+
+    /// The user would rather not have it installed right after the transfer.
+    pub fn keep_for_later(&self, details: &Details) {
+        if details.state.jobs().put_off_update() {
+            self.put_off(details);
+        }
+    }
+
+    /// Back to where the user can decide.
+    pub fn put_off(&self, details: &Details) {
+        let downloaded = matches!(crate::download_state(), Download::Ready);
+        self.set_step(details, if downloaded { UpdateStep::Available } else { UpdateStep::None });
+    }
+
+    pub fn installs(&self, details: &Details) {
         self.set_step(details, UpdateStep::Installing);
-        std::thread::spawn(|| crate::apply_staged_update_now());
+    }
+
+    pub fn show_install_error(&self, details: &Details, reason: String) {
+        details.window.set_update_error(reason.into());
+        self.set_step(details, UpdateStep::DownloadFailed);
     }
 }
 

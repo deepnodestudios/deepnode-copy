@@ -1049,6 +1049,7 @@ fn connect(window: &DetailsWindow) {
     window.on_update_check(|| with(|d| d.about.check(d)));
     window.on_update_download(|| with(|d| d.about.download(d)));
     window.on_update_install_staged(|| with(|d| d.about.install_staged(d)));
+    window.on_update_keep_for_later(|| with(|d| d.about.keep_for_later(d)));
 
     window.window().on_winit_window_event(|_, event| {
         match event {

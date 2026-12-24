@@ -118,6 +118,7 @@ export component SettingsPage inherits Rectangle {
     callback update-check;
     callback update-download;
     callback update-install-staged;
+    callback update-keep-for-later;
 
     private property <length> wide: min(root.width - 48px, 900px);
     private property <length> half: (root.wide - 48px) / 2;
@@ -251,6 +252,7 @@ export component SettingsPage inherits Rectangle {
                     check => { root.update-check(); }
                     download => { root.update-download(); }
                     install-staged => { root.update-install-staged(); }
+                    keep-for-later => { root.update-keep-for-later(); }
                 }
             }
         }

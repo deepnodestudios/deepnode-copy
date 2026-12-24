@@ -5,7 +5,7 @@ import { Icons } from "icons.slint";
 import { Look } from "look.slint";
 import { Fill, Label, Say, ScrollArea } from "widgets.slint";
 
-export enum UpdateStep { none, checking, up-to-date, available, downloading, installing, failed, download-failed }
+export enum UpdateStep { none, checking, up-to-date, available, downloading, waiting, installing, failed, download-failed }
 
 export struct AboutTexts {
     title: string,
@@ -40,8 +40,10 @@ export component Version inherits VerticalLayout {
     callback check;
     callback download;
     callback install-staged;
+    callback keep-for-later;
 
-    private property <bool> busy: root.step == UpdateStep.checking || root.step == UpdateStep.downloading || root.step == UpdateStep.installing;
+    private property <bool> busy: root.step == UpdateStep.checking || root.step == UpdateStep.downloading || root.step == UpdateStep.installing
+        || root.step == UpdateStep.waiting;
     private property <bool> newer: root.step == UpdateStep.available || root.step == UpdateStep.downloading || root.step == UpdateStep.download-failed
         || (root.step == UpdateStep.installing && root.staged == "");
 
@@ -89,7 +91,23 @@ export component Version inherits VerticalLayout {
             clicked => { root.mail(); }
         }
     }
-    if root.staged != "" && !root.newer: VerticalLayout {
+    if root.step == UpdateStep.waiting: VerticalLayout {
+        spacing: 8px;
+        Note {
+            text: Say.t("Kopyalama bitince güncelleme kurulur ve uygulama kapanır. Yeni işler de önce tamamlanır.", "The update is installed and the app closes when everything is copied. New jobs are finished first, too.");
+            color: Look.text;
+        }
+        Rectangle {
+            height: 32px;
+            Button {
+                x: Dir.x(0px, self.width, parent.width);
+                text: Say.t("Şimdilik kurma", "Not now");
+                icon-size: 0px;
+                clicked => { root.keep-for-later(); }
+            }
+        }
+    }
+    if root.staged != "" && !root.newer && root.step != UpdateStep.waiting: VerticalLayout {
         spacing: 8px;
         Note {
             text: Say.t("Sürüm ", "Version ") + root.staged + Say.t(" indirildi. Uygulama kapanınca ya da bir sonraki kopyalamada kendiliğinden kurulur.", " is here. It is installed when the app closes or with the next copy.");

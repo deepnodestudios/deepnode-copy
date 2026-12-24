@@ -209,6 +209,7 @@ export component DetailsWindow inherits Window {
     callback update-check;
     callback update-download;
     callback update-install-staged;
+    callback update-keep-for-later;
 
     callback answer(string);
 
@@ -419,6 +420,7 @@ export component DetailsWindow inherits Window {
                     update-check => { root.update-check(); }
                     update-download => { root.update-download(); }
                     update-install-staged => { root.update-install-staged(); }
+                    update-keep-for-later => { root.update-keep-for-later(); }
                 }
                 if root.page == Page.history: HistoryPage {
                     sessions: root.sessions;
