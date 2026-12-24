@@ -1,7 +1,9 @@
-// The question about a file that already exists, 580 x 420. The copy window turns into it, the
-// detailed window shows it on top.
+// The question about a file that already exists. Both windows show it in place, below what runs.
 
-import { Button, CheckBox, Dir, Fonts, Icon, Tip } from "common.slint";
+import { Button, CheckBox, Dir, Icon } from "common.slint";
+import { Icons } from "icons.slint";
+import { Look } from "look.slint";
+import { Label, Line } from "widgets.slint";
 
 /// Texts of both this question and the copy window that depend on the language only.
 export struct Labels {
@@ -15,13 +17,11 @@ export struct Labels {
     opening: string,
     pin: string,
     minimize: string,
-    expand: string,
     close: string,
     clear-queue: string,
     held: string,
     transferred: string,
     remaining: string,
-    conflict-title: string,
     conflict-hint: string,
     source-file: string,
     target-file: string,
@@ -32,7 +32,6 @@ export struct Labels {
     rename: string,
     skip-file: string,
     apply-to-all: string,
-    cancel-transfer: string,
 }
 
 export struct ConflictTexts {
@@ -45,115 +44,50 @@ export struct ConflictTexts {
     source-is-newer: bool,
 }
 
-/// Text at a distance from the side where reading starts, on the 580 wide surface.
-export component Label inherits Text {
-    in property <length> at;
-    /// Shown while the pointer rests on the text, for texts that may be cut off.
-    in property <string> tip;
-    x: Dir.x(root.at, root.width, 580px);
-    overflow: elide;
-    horizontal-alignment: Dir.rtl ? right : left;
-    if root.tip != "": Tooltip {
-        Tip { text: root.tip; font: root.font-family; }
-    }
-}
-
-export component PlacedButton inherits Button {
-    in property <length> at;
-    x: Dir.x(root.at, root.width, 580px);
-}
-
-export component WindowButton inherits PlacedButton {
-    y: 15px;
-    width: 22px;
-    height: 22px;
-    icon-size: 12px;
-    inset: 5px;
-    radius: 6px;
-    color: #111624;
-    text-color: #94a3b8;
-    hover-text-color: #e2e8f0;
-}
-
 component FileCard inherits Rectangle {
-    in property <length> at;
     in property <string> title;
-    in property <color> title-color;
     in property <string> age;
-    in property <color> age-color;
-    in property <string> name;
-    in property <string> name-font;
+    in property <bool> is-newer;
     in property <string> size;
     in property <string> date;
 
-    x: Dir.x(root.at, root.width, 580px);
-    width: 270px;
-    height: 104px;
-    border-radius: 12px;
-    border-width: 1px;
+    horizontal-stretch: 1;
+    preferred-width: 200px;
+    height: 58px;
+    border-radius: 8px;
+    background: Look.text.with-alpha(0.07);
     accessible-role: groupbox;
     accessible-label: root.title;
 
     Text {
-        x: Dir.x(13px, self.width, root.width);
-        y: 13px;
+        x: Dir.x(12px, self.width, root.width);
+        y: 9px;
         text: root.title;
-        color: root.title-color;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.4px;
-    }
-    Rectangle {
-        x: Dir.x(root.width - self.width - 13px, self.width, root.width);
-        y: 11px;
-        width: age-text.preferred-width + 12px;
-        height: 18px;
-        border-radius: 9px;
-        border-width: 1px;
-        border-color: root.age-color.with-alpha(0.45);
-        background: root.age-color.with-alpha(0.15);
-        age-text := Text {
-            text: root.age;
-            color: root.age-color;
-            font-size: 9px;
-            font-weight: 700;
-        }
+        color: Look.soft;
+        font-size: 12px;
     }
     Text {
-        x: 13px;
-        y: 35px;
-        width: root.width - 26px;
-        text: root.name;
-        font-family: root.name-font;
-        color: white;
+        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        y: 9px;
+        text: root.age;
+        color: root.is-newer ? Look.good : Look.soft;
         font-size: 12px;
-        font-weight: 700;
-        overflow: elide;
-        horizontal-alignment: Dir.rtl ? right : left;
-        Tooltip {
-            Tip { text: root.name; font: root.name-font; }
-        }
+        font-weight: root.is-newer ? 600 : 400;
     }
-    for line[i] in [
-        { text: root.size, outline: "M22 12H2 M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z M6 16h.01 M10 16h.01" },
-        { text: root.date, outline: "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0z M12 6v6l4 2" },
-    ]: Rectangle {
-        y: 57px + i * 19px;
-        height: 16px;
-        Icon {
-            x: Dir.x(13px, self.width, root.width);
-            width: 12px;
-            height: 12px;
-            outline: line.outline;
-            stroke: #94a3b8;
-        }
-        Text {
-            x: Dir.x(31px, self.width, root.width);
-            text: line.text;
-            color: i == 0 ? #cbd5e1 : #94a3b8;
-            font-size: 11px;
-            font-family: Fonts.mono;
-        }
+    Text {
+        x: Dir.x(12px, self.width, root.width);
+        y: 30px;
+        text: root.size;
+        color: Look.text;
+        font-size: 13px;
+        font-weight: 600;
+    }
+    Text {
+        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        y: 30px;
+        text: root.date;
+        color: Look.text;
+        font-size: 13px;
     }
 }
 
@@ -161,113 +95,88 @@ export component ConflictQuestion inherits Rectangle {
     in property <Labels> labels;
     in property <ConflictTexts> conflict;
     in-out property <bool> apply-to-all;
+    /// The box for all files has its place next to the answers, or else below them.
+    out property <bool> beside: root.width > answers.width + 300px;
     callback answer(string);
-    callback cancel;
 
-    width: 580px;
-    height: 420px;
+    height: root.beside ? 184px : 212px;
 
     Icon {
-        x: Dir.x(15px, self.width, 580px);
-        y: 18px;
-        width: 16px;
-        height: 16px;
-        outline: "M21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3 M12 9v4 M12 17h.01";
-        stroke: #fbbf24;
-    }
-    Label {
-        at: 41px;
-        y: 18px;
-        width: 490px;
-        text: root.labels.conflict-title;
-        color: white;
-        font-size: 12px;
-        font-weight: 700;
-    }
-    Rectangle { x: 15px; y: 45px; width: 550px; height: 1px; background: #172136; }
-    Label {
-        at: 15px;
-        y: 66px;
-        width: 550px;
-        text: root.labels.conflict-hint;
-        color: #94a3b8;
-        font-size: 11px;
-        wrap: word-wrap;
-    }
-    FileCard {
-        at: 15px;
-        y: 112px;
-        border-color: #10b98166;
-        background: #022c2233;
-        title: root.labels.source-file;
-        title-color: #34d399;
-        age: root.conflict.source-is-newer ? root.labels.newer : root.labels.older;
-        age-color: #6ee7b7;
-        name: root.conflict.name;
-        name-font: root.conflict.name-font;
-        size: root.conflict.source-size;
-        date: root.conflict.source-date;
-    }
-    FileCard {
-        at: 295px;
-        y: 112px;
-        border-color: #334155cc;
-        background: #0f172a66;
-        title: root.labels.target-file;
-        title-color: #94a3b8;
-        age: root.conflict.source-is-newer ? root.labels.older : root.labels.newer;
-        age-color: #cbd5e1;
-        name: root.conflict.name;
-        name-font: root.conflict.name-font;
-        size: root.conflict.target-size;
-        date: root.conflict.target-date;
-    }
-    for choice[i] in [
-        { action: "older", text: root.labels.only-older, outline: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8 M21 3v5h-5" },
-        { action: "overwrite", text: root.labels.overwrite, outline: "M16 3l4 4-4 4 M20 7H4 M8 21l-4-4 4-4 M4 17h16" },
-        { action: "rename", text: root.labels.rename, outline: "M16 3h5v5 M8 3H3v5 M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3 M15 9l6-6" },
-        { action: "skip", text: root.labels.skip-file, outline: "M13 19 L22 12 L13 5 Z M2 19 L11 12 L2 5 Z" },
-    ]: PlacedButton {
-        at: mod(i, 2) == 0 ? 15px : 294px;
-        y: 244px + floor(i / 2) * 46px;
-        width: 271px;
-        height: 38px;
-        text: choice.text;
-        outline: choice.outline;
-        color: i == 0 ? #2563eb : #121827;
-        hover-color: i == 0 ? #3b82f6 : #1a233a;
-        outline-color: i == 0 ? transparent : #334155;
-        text-color: i == 0 ? white : #e2e8f0;
-        clicked => { root.answer(choice.action); }
-    }
-    Rectangle { x: 15px; y: 366px; width: 550px; height: 1px; background: #172136; }
-    CheckBox {
-        x: Dir.x(15px, self.width, 580px);
-        y: 381px;
-        width: 360px;
+        x: Dir.x(18px, self.width, root.width);
+        y: 17px;
+        width: 18px;
         height: 18px;
+        outline: Icons.warning;
+        stroke: Look.hold;
+    }
+    Label {
+        x: Dir.x(46px, self.width, root.width);
+        y: 15px;
+        width: root.width - 64px;
+        text: root.conflict.name;
+        tip: root.conflict.name;
+        font-family: root.conflict.name-font;
+        color: Look.text;
+        font-size: 15px;
+        font-weight: 600;
+    }
+    Label {
+        x: Dir.x(46px, self.width, root.width);
+        y: 37px;
+        width: root.width - 64px;
+        text: root.labels.conflict-hint;
+        color: Look.soft;
+        font-size: 13px;
+    }
+    Line {
+        x: 18px;
+        y: 64px;
+        width: root.width - 36px;
+        height: 58px;
+        spacing: 10px;
+        FileCard {
+            title: root.labels.source-file;
+            is-newer: root.conflict.source-is-newer;
+            age: root.conflict.source-is-newer ? root.labels.newer : root.labels.older;
+            size: root.conflict.source-size;
+            date: root.conflict.source-date;
+        }
+        FileCard {
+            title: root.labels.target-file;
+            is-newer: !root.conflict.source-is-newer;
+            age: root.conflict.source-is-newer ? root.labels.older : root.labels.newer;
+            size: root.conflict.target-size;
+            date: root.conflict.target-date;
+        }
+    }
+    answers := Line {
+        x: Dir.x(18px, self.width, root.width);
+        y: 134px;
+        width: self.preferred-width;
+        height: 34px;
+        spacing: 8px;
+        for choice[i] in [
+            { action: "older", text: root.labels.only-older },
+            { action: "overwrite", text: root.labels.overwrite },
+            { action: "rename", text: root.labels.rename },
+            { action: "skip", text: root.labels.skip-file },
+        ]: Button {
+            height: 34px;
+            icon-size: 0px;
+            weight: i == 0 ? 600 : 400;
+            text: choice.text;
+            color: i == 0 ? Look.hold : Look.raised;
+            hover-color: i == 0 ? Look.text : Look.hover;
+            text-color: i == 0 ? Look.ground : Look.text;
+            clicked => { root.answer(choice.action); }
+        }
+    }
+    CheckBox {
+        x: Dir.x(root.beside ? answers.width + 34px : 18px, self.width, root.width);
+        y: root.beside ? 142px : 180px;
+        width: root.width - (root.beside ? answers.width + 52px : 36px);
         label: root.labels.apply-to-all;
         checked: root.apply-to-all;
         toggled => { root.apply-to-all = !root.apply-to-all; }
-    }
-    PlacedButton {
-        at: 565px - self.width;
-        y: 376px;
-        inset: 12px;
-        text: root.labels.cancel-transfer;
-        outline: "M18 6 L6 18 M6 6 L18 18";
-        color: #1d0812;
-        hover-color: #4c0519;
-        outline-color: #88133799;
-        text-color: #fda4af;
-        hover-text-color: white;
-        clicked => { root.cancel(); }
-    }
-    WindowButton {
-        at: 543px;
-        tip: root.labels.cancel-transfer;
-        outline: "M18 6 L6 18 M6 6 L18 18";
-        hover-text-color: #fb7185;
-        clicked => { root.cancel(); }
     }
 }

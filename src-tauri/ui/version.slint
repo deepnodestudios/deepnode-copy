@@ -1,0 +1,160 @@
+// What the program is, and whether there is a newer version of it.
+
+import { Button, Dir, StartButton } from "common.slint";
+import { Icons } from "icons.slint";
+import { Look } from "look.slint";
+import { Fill, Label, Say, ScrollArea } from "widgets.slint";
+
+export enum UpdateStep { none, checking, up-to-date, available, downloading, installing, failed, download-failed }
+
+export struct AboutTexts {
+    title: string,
+    app: string,
+    version: string,
+    check: string,
+    up-to-date: string,
+    available: string,
+    download: string,
+    downloading: string,
+    installing: string,
+    retry: string,
+}
+
+component Note inherits Text {
+    color: Look.soft;
+    font-size: 13px;
+    wrap: word-wrap;
+    horizontal-alignment: Dir.rtl ? right : left;
+}
+
+export component Version inherits VerticalLayout {
+    in property <AboutTexts> texts;
+    in property <UpdateStep> step;
+    in property <string> new-version;
+    in property <string> notes;
+    in property <string> error;
+    in property <int> percent;
+    /// Version that was downloaded in the background and waits for the app to close.
+    in property <string> staged;
+    callback mail;
+    callback check;
+    callback download;
+    callback install-staged;
+
+    private property <bool> busy: root.step == UpdateStep.checking || root.step == UpdateStep.downloading || root.step == UpdateStep.installing;
+    private property <bool> newer: root.step == UpdateStep.available || root.step == UpdateStep.downloading || root.step == UpdateStep.download-failed
+        || (root.step == UpdateStep.installing && root.staged == "");
+
+    spacing: 12px;
+    alignment: start;
+
+    Rectangle {
+        height: 48px;
+        Image {
+            x: Dir.x(0px, self.width, parent.width);
+            width: 48px;
+            height: 48px;
+            source: @image-url("../icons/128x128.png");
+        }
+        Text {
+            x: Dir.x(62px, self.width, parent.width);
+            y: 4px;
+            text: root.texts.app;
+            color: Look.text;
+            font-size: 14px;
+            font-weight: 600;
+        }
+        Text {
+            x: Dir.x(62px, self.width, parent.width);
+            y: 25px;
+            text: root.texts.version + ", DeepNode Studios";
+            color: Look.soft;
+            font-size: 13px;
+        }
+    }
+    Rectangle {
+        height: 32px;
+        check := Button {
+            x: Dir.x(0px, self.width, parent.width);
+            enabled: !root.busy;
+            text: root.texts.check;
+            outline: Icons.refresh;
+            clicked => { root.check(); }
+        }
+        Button {
+            x: Dir.x(check.width + 8px, self.width, parent.width);
+            text: Say.t("E-posta yaz", "Write an e-mail");
+            tip: "deepnodestudios@gmail.com";
+            outline: Icons.mail;
+            clicked => { root.mail(); }
+        }
+    }
+    if root.staged != "" && !root.newer: VerticalLayout {
+        spacing: 8px;
+        Note {
+            text: Say.t("Sürüm ", "Version ") + root.staged + Say.t(" indirildi. Uygulama kapanınca ya da bir sonraki kopyalamada kendiliğinden kurulur.", " is here. It is installed when the app closes or with the next copy.");
+        }
+        Rectangle {
+            height: 32px;
+            StartButton {
+                x: Dir.x(0px, self.width, parent.width);
+                enabled: root.step != UpdateStep.installing;
+                text: root.step == UpdateStep.installing ? Say.t("Kuruluyor…", "Installing…") : Say.t("Şimdi kur ve yeniden başlat", "Install now and restart");
+                clicked => { root.install-staged(); }
+            }
+        }
+    }
+    if root.step == UpdateStep.up-to-date && root.staged == "": Note { text: root.texts.up-to-date; color: Look.good; }
+    if root.newer: VerticalLayout {
+        spacing: 8px;
+        Note { text: root.texts.available + " " + root.new-version; color: Look.text; font-weight: 600; }
+        if root.notes != "": Rectangle {
+            height: 110px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Look.line;
+            background: Look.panel;
+            ScrollArea {
+                x: 12px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+                content-height: notes.preferred-height;
+                notes := Note {
+                    y: 0px;
+                    width: parent.width - 14px;
+                    height: self.preferred-height;
+                    text: root.notes;
+                }
+            }
+        }
+        if root.step == UpdateStep.available: Rectangle {
+            height: 32px;
+            StartButton {
+                x: Dir.x(0px, self.width, parent.width);
+                text: root.texts.download;
+                clicked => { root.download(); }
+            }
+        }
+        if root.step == UpdateStep.downloading: Rectangle {
+            height: 36px;
+            border-radius: 8px;
+            background: Look.raised;
+            clip: true;
+            Fill { fraction: root.percent / 100; tint: Look.good-fill; }
+            Label { x: 12px; width: parent.width - 24px; text: root.texts.downloading; color: Look.text; font-size: 13px; }
+        }
+        if root.step == UpdateStep.installing: Note { text: root.texts.installing; }
+        if root.step == UpdateStep.download-failed: Note { text: root.error; color: Look.bad; }
+        if root.step == UpdateStep.download-failed: Rectangle {
+            height: 32px;
+            Button {
+                x: Dir.x(0px, self.width, parent.width);
+                text: root.texts.retry;
+                outline: Icons.rerun;
+                clicked => { root.download(); }
+            }
+        }
+    }
+    if root.step == UpdateStep.failed: Note { text: root.error; color: Look.bad; }
+}

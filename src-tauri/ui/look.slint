@@ -1,0 +1,39 @@
+// The colours of all windows, dark and light. One idea runs through them: work fills a surface from
+// the side where reading starts, in a see-through green like the box on the taskbar. Yellow means
+// it waits, red that something went wrong.
+
+export global Look {
+    in property <bool> dark: true;
+
+    /// Behind everything, panels on it, controls on those, and controls under the pointer.
+    out property <color> ground: root.dark ? #16191d : #eef1f0;
+    out property <color> panel: root.dark ? #1e2227 : #ffffff;
+    out property <color> raised: root.dark ? #2a3037 : #dde5e2;
+    out property <color> hover: root.dark ? #363d46 : #ccd7d3;
+    out property <color> field: root.dark ? #16191d : #ffffff;
+    out property <color> line: root.dark ? #2c323a : #dbe2df;
+    out property <color> edge: root.dark ? #414953 : #b3bfba;
+    /// Around the control that has the keyboard.
+    out property <color> focus: root.dark ? #eef1f3 : #17201c;
+
+    out property <color> text: root.dark ? #eef1f3 : #17201c;
+    out property <color> soft: root.dark ? #c3cbd2 : #3f4c46;
+    out property <color> faint: root.dark ? #98a3ad : #5a6862;
+
+    /// Buttons that start something, and the text on them.
+    out property <color> start: root.dark ? #3ecf8e : #157a4b;
+    out property <color> start-hover: root.dark ? #63dda6 : #0f6a40;
+    out property <color> on-start: root.dark ? #06281a : #ffffff;
+
+    out property <color> good: root.dark ? #3ecf8e : #0f6239;
+    out property <color> hold: root.dark ? #f2b84b : #8f5a00;
+    out property <color> bad: root.dark ? #ff8f8a : #a3211d;
+    /// The same three as fillings of whole surfaces.
+    out property <color> good-fill: root.dark ? #3ecf8e2e : #1c8f5a2b;
+    out property <color> hold-fill: root.dark ? #f2b84b2e : #e0a0302e;
+    out property <color> bad-fill: root.dark ? #ff8f8a29 : #d8433d24;
+    out property <color> hold-panel: root.dark ? #2b2718 : #fff6e0;
+    out property <color> bad-panel: root.dark ? #33201f : #fdecea;
+
+    out property <color> shade: root.dark ? #000000a0 : #17201c40;
+}

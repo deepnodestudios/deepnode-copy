@@ -13,6 +13,13 @@ pub enum Choice {
     DeepnodeCopy,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Dark,
+    Light,
+}
+
 /// How transfers run. The values are those of the older versions; the settings page lists them.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -36,6 +43,26 @@ impl Default for TransferSettings {
     }
 }
 
+impl TransferSettings {
+    /// Name of the method that verifies the files, `None` when none does.
+    pub fn verified_by(&self) -> Option<&'static str> {
+        (self.verify_mode != "never").then(|| HASH_METHODS[self.hash_index()].1)
+    }
+
+    pub fn hash_index(&self) -> usize {
+        HASH_METHODS.iter().position(|(value, _)| *value == self.hash_algorithm).unwrap_or(0)
+    }
+}
+
+/// The methods as they are stored and as they are shown.
+pub const HASH_METHODS: [(&str, &str); 5] = [
+    ("xxhash3", "xxHash3-64"),
+    ("xxhash128", "xxHash3-128"),
+    ("blake3", "BLAKE3"),
+    ("sha256", "SHA-256"),
+    ("md5", "MD5"),
+];
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -44,13 +71,15 @@ pub struct Settings {
     /// Preselect `last_choice` instead of DeepNode Copy.
     pub remember: bool,
     pub last_choice: Option<Choice>,
+    /// Colours of the windows; `None`: like the other windows of Windows.
+    pub theme: Option<Theme>,
     /// `None` until the user has changed one, or those of an older version were carried over.
     pub transfer: Option<TransferSettings>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { language: None, remember: true, last_choice: None, transfer: None }
+        Self { language: None, remember: true, last_choice: None, theme: None, transfer: None }
     }
 }
 
@@ -58,6 +87,23 @@ impl Settings {
     pub fn preselected(&self) -> Choice {
         self.last_choice.filter(|_| self.remember).unwrap_or(Choice::DeepnodeCopy)
     }
+
+    pub fn is_dark(&self) -> bool {
+        self.theme.map_or_else(windows_is_dark, |theme| theme == Theme::Dark)
+    }
+}
+
+/// The colours the user has chosen in Windows for its apps.
+fn windows_is_dark() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (mut light, mut size) = (0u32, 4u32);
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let (value, target) = (w!("AppsUseLightTheme"), &mut light as *mut u32 as *mut _);
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_DWORD, None, Some(target), Some(&mut size))
+    };
+    read.is_err() || light == 0
 }
 
 pub fn path() -> PathBuf {
@@ -128,6 +174,7 @@ mod tests {
                 language: Some("de".into()),
                 remember: false,
                 last_choice: Some(Choice::Explorer),
+                theme: None,
                 transfer: Some(TransferSettings::default()),
             }
         );
@@ -161,6 +208,23 @@ mod tests {
         settings.remember = false;
         assert_eq!(settings.preselected(), Choice::DeepnodeCopy);
         assert_eq!(Settings::default().preselected(), Choice::DeepnodeCopy);
+    }
+
+    #[test]
+    fn a_chosen_theme_wins_over_windows() {
+        let with = |theme| Settings { theme: Some(theme), ..Default::default() }.is_dark();
+        assert_eq!((with(Theme::Dark), with(Theme::Light)), (true, false));
+        assert_eq!(serde_json::to_string(&Theme::Light).unwrap(), "\"light\"");
+    }
+
+    #[test]
+    fn the_method_is_named_only_when_it_is_used() {
+        let with = |mode: &str, hash: &str| {
+            TransferSettings { verify_mode: mode.into(), hash_algorithm: hash.into(), ..Default::default() }.verified_by()
+        };
+        assert_eq!(with("always", "blake3"), Some("BLAKE3"));
+        assert_eq!(with("ondifference", "unknown"), Some("xxHash3-64"));
+        assert_eq!(with("never", "blake3"), None);
     }
 
     #[test]

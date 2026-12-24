@@ -9,7 +9,6 @@ pub struct Strings {
     pub app_title: &'static str,
     pub copy: &'static str,
     pub move_files: &'static str,
-    pub direct_io: &'static str,
     pub selected_items: &'static str,
     pub cancel: &'static str,
     pub status_failed: &'static str,

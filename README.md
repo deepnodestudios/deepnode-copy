@@ -59,9 +59,12 @@ Hedefte aynı isimli dosya olduğunda:
 
 ### 5. Arayüz (GUI) & Kullanıcı Deneyimi
 - Bütün pencereler yerel (Rust + Slint), WebView2 kullanmaz: düzenleri `src-tauri/ui/`, kodları `src-tauri/src/`.
-- **Seçim Penceresi**: Yapıştırınca/sürükleyince farenin yanında açılır: `popup.slint`, `popup.rs`.
-- **Kompakt (Mini İlerleme Barı)**: Masaüstünde az yer kaplayan ultra minimalist ilerleme penceresi.
-- **Genişletilmiş Görünüm**: Gerçek zamanlı dalga formu Hız Grafiği (Speed Chart), detaylı dosya listesi, Başarılı/Atlanan/Hatalı filtreleri.
+- **Dolan kutu**: İş ilerledikçe yüzeyler görev çubuğundaki gibi saydam yeşille dolar; duraklayınca sarı, hatada kırmızı olur.
+- **Seçim Penceresi**: Yapıştırınca/sürükleyince farenin yanında açılır, işi Gezgin mi DeepNode Copy mi yapsın diye sorar: `popup.slint`, `popup.rs`.
+- **Küçük Pencere**: Süren kopyalamayı izler; tamamı ilerlemeyle dolar, aynı adlı dosyayı yerinde sorar.
+- **Aktarım**: Dosya listesi, hedef, ayarlar ve başlatma tek ekranda; hız eğrisi ana kutunun içinde.
+- **Geçmiş**: Günlere ayrılmış aktarımlar, arama, HTML/CSV/xxh3 raporu, tekrar kopyalama.
+- **Ayarlar**: Aynı adlı dosya kuralı, doğrulama, dil, koyu/açık renkler, sağ tık menüsü, sürüm ve güncelleme.
 - **Her Zaman Üstte (Always On Top)** desteği.
 - **Bittiğinde Yapılacak Eylemler (On Finish)**:
   - Bilgisayarı Kapat (Shutdown)

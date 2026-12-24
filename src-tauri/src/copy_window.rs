@@ -15,13 +15,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::jobs::{self, QueueView};
 use crate::screens::{self, Screen};
-use crate::texts::{self, either as in_language, font_for, mono_font, Strings};
+use crate::texts::{self, either as in_language, font_for, Strings};
 use crate::ui::{ConflictTexts, CopyWindow, Labels, Stage, TransferTexts};
 use crate::{log_engine, popup, settings, signals, ui_thread, AppState, CurrentTransferState, FilePhase};
 
 /// Logical size, as laid out in `ui/copy.slint`: following the transfer and asking about a file.
-const SIZE: (f64, f64) = (580.0, 190.0);
-const ASKING_SIZE: (f64, f64) = (580.0, 420.0);
+const SIZE: (f64, f64) = (560.0, 150.0);
+const ASKING_SIZE: (f64, f64) = (560.0, 212.0);
 
 /// How long a finished transfer stays on screen.
 const CLOSES_AFTER: Duration = Duration::from_millis(2500);
@@ -81,7 +81,6 @@ pub struct Follower {
 impl Follower {
     pub fn new(app: AppHandle, state: AppState) -> Result<Self, slint::PlatformError> {
         let window = CopyWindow::new()?;
-        window.set_mono_font(mono_font().into());
         connect(&window, &app, &state);
         Ok(Self {
             window,
@@ -108,6 +107,7 @@ impl Follower {
         self.window.set_text_font(font_for(&format!("{}{}", labels.pause, labels.pin), language, "Segoe UI").into());
         self.window.set_labels(labels);
         self.window.set_rtl(language == "ar");
+        self.window.set_dark(settings.is_dark());
         self.window.set_direct_io(settings.transfer.is_some_and(|transfer| transfer.direct_io));
         self.window.set_opening_details(false);
 
@@ -149,7 +149,7 @@ impl Follower {
         if let Some(hwnd) = popup::handle_of(self.window.window()) {
             HANDLE.store(hwnd.0 as isize, Ordering::Relaxed);
             let _ = unsafe { SetForegroundWindow(hwnd) };
-            self.window.set_own_outline(!popup::draw_outline(hwnd, 0x003b_291e));
+            self.window.set_own_outline(!popup::draw_outline(hwnd, self.window.get_dark()));
         }
     }
 
@@ -338,32 +338,20 @@ pub fn labels(language: &str, strings: &Strings) -> Labels {
         details: t("Ayrıntılar", "Details"),
         opening: t("Açılıyor…", "Opening…"),
         minimize: t("Simge Durumuna Küçült", "Minimize"),
-        expand: t("Pencereyi Genişlet", "Expand Window"),
-        clear_queue: t("Sırayı temizlemek için tıklayın", "Click to clear the queue"),
-        held: t("Duraklatıldı", "Paused"),
+        clear_queue: t("Sırayı temizlemek için tıkla", "Click to clear the queue"),
+        held: t("Fare üstündeyken açık kalır", "Stays open under the pointer"),
         transferred: t("Aktarılan", "Transferred"),
         remaining: t("Kalan", "ETA"),
-        conflict_title: t(
-            "Çakışma Tespit Edildi — Hedef Dosya Zaten Mevcut",
-            "Conflict Detected — Target File Already Exists",
-        ),
-        conflict_hint: t(
-            "Hedef konumda aynı ada sahip bir dosya zaten bulunuyor. DeepNode Copy bu dosyayı nasıl işlesin:",
-            "A file with the same name already exists at the destination. Select how DeepNode Copy should handle this file:",
-        ),
-        source_file: t("KAYNAK DOSYA", "SOURCE FILE"),
-        target_file: t("HEDEF DOSYA (MEVCUT)", "TARGET FILE (EXISTING)"),
-        newer: t("DAHA YENİ", "NEWER"),
-        older: t("DAHA ESKİ", "OLDER"),
-        only_older: t("Yalnızca Eskileri Değiştir (Önerilen)", "Overwrite Older (Recommended)"),
-        overwrite: t("Tümünün Üzerine Yaz", "Overwrite All"),
-        rename: t("Yeniden Adlandır (İkisini de Tut)", "Auto-Rename (Keep Both)"),
-        skip_file: t("Bu Dosyayı Atla", "Skip This File"),
-        apply_to_all: t(
-            "Bu oturumdaki kalan tüm çakışmalara uygula",
-            "Apply to all remaining conflicts in this session",
-        ),
-        cancel_transfer: t("Aktarımı İptal Et", "Cancel Transfer"),
+        conflict_hint: t("Hedefte bu adda bir dosya zaten var. Ne yapayım?", "The target already has a file of this name. What now?"),
+        source_file: t("Gelen dosya", "New file"),
+        target_file: t("Hedefteki dosya", "File at the target"),
+        newer: t("daha yeni", "newer"),
+        older: t("daha eski", "older"),
+        only_older: t("Eskiyse değiştir", "Replace if older"),
+        overwrite: t("Üzerine yaz", "Overwrite"),
+        rename: t("İkisini de tut", "Keep both"),
+        skip_file: t("Bu dosyayı atla", "Skip this file"),
+        apply_to_all: t("Kalanların hepsine uygula", "Do this for all that follow"),
     }
 }
 
@@ -396,39 +384,36 @@ fn transfer_texts(
     strings: &Strings,
 ) -> TransferTexts {
     let t = |turkish, english| in_language(language, turkish, english);
-    let (stats, mono) = (&transfer.stats, mono_font());
+    let stats = &transfer.stats;
     let name = match stats.current_file_name.as_str() {
-        "" if stage == Stage::Idle => t("Kuyruk Boş / Beklemede", "Idle / Queue Empty"),
+        "" if stage == Stage::Idle => t("Beklemede", "Idle"),
         "" => strings.status_ready,
         name => name,
     };
     let route = match (transfer.sources.first(), &transfer.destination) {
         (Some(source), Some(destination)) => format!("{source} → {destination}"),
-        _ => t("Aktarım kuyruğu boş — Dosya bekleniyor", "Transfer queue empty — Ready for files").to_string(),
+        _ => t("Kopyalanacak dosya yok", "There is nothing to copy").to_string(),
     };
     let phase = transfer.phase.filter(|_| stage == Stage::Running).map(|phase| phase_text(phase, language));
     let percentage = stats.overall_percentage.clamp(0.0, 100.0);
     let remaining = format_eta(if stage == Stage::Canceled { 0 } else { stats.eta_seconds }, strings);
     let result = match stage {
         Stage::Completed if stats.skipped_files > 0 => format!(
-            "{} ({} {})",
-            t("Aktarım Tamamlandı", "Transfer Completed"),
+            "{}, {} {}",
+            t("Bitti", "Done"),
             stats.skipped_files,
-            t("atlandı", "skipped")
+            t("dosya atlandı", "file(s) skipped")
         ),
-        Stage::Completed => t("Aktarım Tamamlandı", "Transfer Completed").to_string(),
-        Stage::Canceled => t("Aktarım İptal Edildi", "Transfer Canceled").to_string(),
-        Stage::Failed => {
-            let text = t("Aktarım Hatalarla Bitti", "Transfer Finished with Errors");
-            match stats.failed_files {
-                0 => text.to_string(),
-                failed => format!("{text} ({failed})"),
-            }
-        }
-        _ => t("Kuyruk Boş — Beklemede", "Idle — Ready for transfer").to_string(),
+        Stage::Completed => t("Bitti, hepsi yerinde", "Done, everything has arrived").to_string(),
+        Stage::Canceled => t("İptal edildi", "Canceled").to_string(),
+        Stage::Failed => failure_text(stats.failed_files, language),
+        _ => t("Beklemede", "Idle").to_string(),
     };
     let countdown = closes_in.filter(|left| !left.is_zero()).map(|left| {
-        format!("({}s {}...)", left.as_secs_f32().ceil(), t("kapanıyor", "closing"))
+        match language {
+            "tr" => format!("{} sn sonra kapanır", left.as_secs_f32().ceil()),
+            _ => format!("closes in {} s", left.as_secs_f32().ceil()),
+        }
     });
     let queue_text = match (queue.count, queue.failures) {
         (0, 0) => String::new(),
@@ -441,23 +426,36 @@ fn transfer_texts(
         stage,
         name: name.into(),
         name_font: font_for(name, language, "Segoe UI").into(),
-        route_font: font_for(&route, language, mono).into(),
+        route_font: font_for(&route, language, "Segoe UI").into(),
         route: route.into(),
         speed_is_phase: phase.is_some(),
         speed: phase
             .unwrap_or_else(|| format_speed(if stage == Stage::Canceled { 0 } else { stats.current_speed_bps }))
             .into(),
         fraction: percentage / 100.0,
-        transferred: format_bytes(stats.transferred_bytes).into(),
-        total: format!("/ {} ({percentage:.0}%)", format_bytes(stats.total_bytes)).into(),
-        remaining_font: font_for(&remaining, language, mono).into(),
+        percent: if stage == Stage::Idle { String::new() } else { format_percent(percentage, language) }.into(),
+        amount: format!("{} / {}", format_bytes(stats.transferred_bytes), format_bytes(stats.total_bytes)).into(),
+        remaining_font: font_for(&remaining, language, "Segoe UI").into(),
         remaining: remaining.into(),
-        files: format!("({} {} / {})", t("Dosya", "File"), stats.completed_files, stats.total_files).into(),
+        files: format!("{} {} / {}", t("Dosya", "Files"), stats.completed_files, stats.total_files).into(),
         result: result.into(),
         countdown: countdown.unwrap_or_default().into(),
         queue: queue_text.into(),
         queue_waits: queue.count > 0,
     }
+}
+
+pub fn failure_text(failed_files: usize, language: &str) -> String {
+    match failed_files {
+        0 => in_language(language, "Aktarım yapılamadı", "The transfer failed").to_string(),
+        failed => format!("{failed} {}", in_language(language, "dosya aktarılamadı", "file(s) could not be transferred")),
+    }
+}
+
+/// Rounded down: 100 % are reached only at the end.
+pub fn format_percent(percentage: f32, language: &str) -> String {
+    let percentage = percentage.floor();
+    if language == "tr" { format!("%{percentage}") } else { format!("{percentage}%") }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -538,6 +536,11 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_complete_only_at_the_end() {
+        assert_eq!((format_percent(99.96, "tr"), format_percent(100.0, "de")), ("%99".to_string(), "100%".to_string()));
+    }
+
+    #[test]
     fn remaining_time_uses_the_two_largest_units() {
         let (_, turkish) = texts::for_user(&settings::Settings { language: Some("tr".into()), ..Default::default() });
         assert_eq!(format_eta(0, turkish), "0 sn");
@@ -549,10 +552,10 @@ mod tests {
     fn a_transfer_with_failed_files_ends_as_failed() {
         let stats = TransferStats { failed_files: 2, ..Default::default() };
         let shown = texts("completed", stats, (0, 0), "tr");
-        assert_eq!((shown.stage, shown.result.as_str()), (Stage::Failed, "Aktarım Hatalarla Bitti (2)"));
+        assert_eq!((shown.stage, shown.result.as_str()), (Stage::Failed, "2 dosya aktarılamadı"));
         let stats = TransferStats { skipped_files: 1, ..Default::default() };
         let shown = texts("completed", stats, (0, 0), "de");
-        assert_eq!((shown.stage, shown.result.as_str()), (Stage::Completed, "Transfer Completed (1 skipped)"));
+        assert_eq!((shown.stage, shown.result.as_str()), (Stage::Completed, "Done, 1 file(s) skipped"));
     }
 
     #[test]

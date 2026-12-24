@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use deepnode_db::{FileRecord, SessionRecord};
 use slint::{ModelRc, Timer, TimerMode};
 use tauri::async_runtime::spawn;
@@ -14,7 +15,7 @@ use crate::copy_window::{format_bytes, format_date};
 use crate::desk::last_part;
 use crate::details::{self, file_kind, Details};
 use crate::rows::Rows;
-use crate::texts::{either, font_for, mono_font};
+use crate::texts::{either, font_for};
 use crate::ui::{DetailsWindow, HistoryFileRow, Outcome, Page, SessionRow, SessionTexts};
 use crate::{dialog, log_engine, ui_thread};
 
@@ -60,7 +61,14 @@ impl HistoryPage {
             move |row| {
                 let records = records.borrow();
                 let session = records.sessions.get(row)?;
-                Some(session_row(session, records.selected == session.id, records.language))
+                let above = row.checked_sub(1).map(|above| day_of(&records.sessions[above]));
+                let day = Some(day_of(session)).filter(|_| above != Some(day_of(session)));
+                let day = day.map(|day| day_name(day, chrono::Local::now().date_naive(), records.language));
+                Some(SessionRow {
+                    day: day.unwrap_or_default().into(),
+                    selected: records.selected == session.id,
+                    ..session_row(session, records.language)
+                })
             }
         });
         let files = Rows::new({
@@ -225,26 +233,30 @@ impl HistoryPage {
         let Some(session) = session else { return };
         let language = records.language;
         let count = |status: &str| records.files.iter().filter(|file| file.status == status).count() as i32;
-        let speed = session.average_speed_bps;
+        let row = session_row(session, language);
         details.window.set_session(SessionTexts {
-            moved: session.mode == "move",
-            outcome: outcome(&session.status),
-            outcome_text: session.status.as_str().into(),
+            moved: row.moved,
+            outcome: row.outcome,
+            outcome_text: row.outcome_text,
+            name: row.name,
+            name_font: row.name_font,
+            share: row.share,
             date: format_date(session.start_time.timestamp() as u64, language).into(),
             id: session.session_uuid.as_str().into(),
             destination: session.destination.as_str().into(),
-            destination_font: font_for(&session.destination, language, mono_font()).into(),
+            destination_font: font_for(&session.destination, language, "Segoe UI").into(),
             source: session.source_summary.as_str().into(),
-            source_font: font_for(&session.source_summary, language, mono_font()).into(),
+            source_font: font_for(&session.source_summary, language, "Segoe UI").into(),
             size: format_bytes(size_of(session)).into(),
-            completed: session.completed_files.to_string().into(),
-            total: format!(" / {}", session.total_files).into(),
-            failed: match session.failed_files {
-                0 => String::new(),
-                failed => format!("({failed} {})", either(language, "hata", "failed")),
+            files: match session.failed_files {
+                0 => format!("{} / {}", session.completed_files, session.total_files),
+                failed => {
+                    let failed = format!("{failed} {}", either(language, "hata", "failed"));
+                    format!("{} / {}, {failed}", session.completed_files, session.total_files)
+                }
             }
             .into(),
-            speed: if speed > 0.0 { format!("{}/s", format_bytes(speed as u64)) } else { "-".to_string() }.into(),
+            speed: speed_of(session).unwrap_or("-".to_string()).into(),
             all: records.files.len() as i32,
             done: count("completed"),
             errors: count("failed"),
@@ -347,6 +359,16 @@ fn outcome(status: &str) -> Outcome {
     }
 }
 
+/// A state that is not an outcome yet, or never became one.
+fn other_outcome<'a>(status: &'a str, language: &str) -> &'a str {
+    match status {
+        "in_progress" | "copying" | "verifying" => either(language, "Sürüyor", "Running"),
+        "interrupted" => either(language, "Yarıda kaldı", "Interrupted"),
+        "pending" => either(language, "Başlamadı", "Not started"),
+        other => other,
+    }
+}
+
 fn size_of(session: &SessionRecord) -> u64 {
     if session.transferred_bytes > 0 { session.transferred_bytes } else { session.total_bytes }
 }
@@ -383,24 +405,38 @@ fn matching(files: &[FileRecord], status: Option<&str>, text: &str) -> Vec<usize
         .collect()
 }
 
-fn session_row(session: &SessionRecord, selected: bool, language: &str) -> SessionRow {
-    let speed = session.average_speed_bps;
+fn speed_of(session: &SessionRecord) -> Option<String> {
+    Some(session.average_speed_bps).filter(|&speed| speed > 0.0).map(|speed| format!("{}/s", format_bytes(speed as u64)))
+}
+
+fn day_of(session: &SessionRecord) -> NaiveDate {
+    session.start_time.with_timezone(&chrono::Local).date_naive()
+}
+
+fn day_name(day: NaiveDate, today: NaiveDate, language: &str) -> String {
+    match (today - day).num_days() {
+        0 => either(language, "Bugün", "Today").to_string(),
+        1 => either(language, "Dün", "Yesterday").to_string(),
+        _ => day.format(if language == "tr" { "%d.%m.%Y" } else { "%-d %b %Y" }).to_string(),
+    }
+}
+
+fn session_row(session: &SessionRecord, language: &str) -> SessionRow {
+    let name = last_part(&session.destination);
+    let files = format!("{} {}", session.total_files, either(language, "dosya", "files"));
+    let facts = [Some(files), Some(format_bytes(size_of(session))), speed_of(session)];
+    let time = session.start_time.with_timezone(&chrono::Local);
     SessionRow {
-        selected,
+        name: name.into(),
+        name_font: font_for(name, language, "Segoe UI").into(),
+        time: time.format(if language == "en" { "%-I:%M %p" } else { "%H:%M" }).to_string().into(),
+        share: if session.total_files > 0 { session.completed_files as f32 / session.total_files as f32 } else { 0.0 },
+        summary: facts.into_iter().flatten().collect::<Vec<_>>().join(", ").into(),
         moved: session.mode == "move",
         outcome: outcome(&session.status),
-        outcome_text: session.status.as_str().into(),
-        date: format_date(session.start_time.timestamp() as u64, language).into(),
+        outcome_text: other_outcome(&session.status, language).into(),
         destination: session.destination.as_str().into(),
-        destination_font: font_for(&session.destination, language, "Segoe UI").into(),
-        summary: format!(
-            "{} {} • {}",
-            session.total_files,
-            either(language, "dosya", "files"),
-            format_bytes(size_of(session))
-        )
-        .into(),
-        speed: if speed > 0.0 { format!("{}/s", format_bytes(speed as u64)) } else { String::new() }.into(),
+        ..Default::default()
     }
 }
 
@@ -412,10 +448,10 @@ fn history_file_row(file: &FileRecord, copied: Option<&str>, language: &str) -> 
         name: name.into(),
         name_font: font_for(name, language, "Segoe UI").into(),
         path: file.src_path.as_str().into(),
-        path_font: font_for(&file.src_path, language, mono_font()).into(),
+        path_font: font_for(&file.src_path, language, "Segoe UI").into(),
         size: format_bytes(file.size).into(),
         outcome: outcome(&file.status),
-        outcome_text: file.status.as_str().into(),
+        outcome_text: other_outcome(&file.status, language).into(),
         hash: hash.into(),
         copied: !hash.is_empty() && copied == Some(hash),
         error: file.error_message.as_deref().unwrap_or_default().into(),
@@ -456,6 +492,22 @@ mod tests {
         let files = [file(r"D:\a", "completed"), file(r"D:\b", "failed"), file(r"D:\a", "failed")];
         assert_eq!(sources_again(&files, false), [r"D:\a", r"D:\b"]);
         assert_eq!(sources_again(&files, true), [r"D:\b", r"D:\a"]);
+    }
+
+    #[test]
+    fn unfinished_transfers_are_named_in_words() {
+        assert_eq!(other_outcome("interrupted", "tr"), "Yarıda kaldı");
+        assert_eq!(other_outcome("in_progress", "de"), "Running");
+        assert_eq!(other_outcome("something new", "tr"), "something new");
+    }
+
+    #[test]
+    fn days_are_named_from_today() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert_eq!(day_name(day(24), day(24), "tr"), "Bugün");
+        assert_eq!(day_name(day(23), day(24), "en"), "Yesterday");
+        assert_eq!(day_name(day(3), day(24), "tr"), "03.12.2026");
+        assert_eq!(day_name(day(3), day(24), "en"), "3 Dec 2026");
     }
 
     #[test]

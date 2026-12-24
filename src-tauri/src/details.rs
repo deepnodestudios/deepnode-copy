@@ -1,7 +1,6 @@
 //! The detailed window: the list of files, speed, verification, settings and earlier transfers.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -23,32 +22,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::about::About;
 use crate::copy_window::{
-    conflict_texts, format_bytes, format_eta, format_speed, labels, phase_text, stage_of,
+    conflict_texts, failure_text, format_bytes, format_eta, format_percent, format_speed, labels, phase_text, stage_of,
 };
 use crate::desk::{last_part, target_of, Change, Desk, Row};
 use crate::history_page::HistoryPage;
 use crate::rows::Rows;
 use crate::screens::{self, Screen};
-use crate::settings::{self, Settings, TransferSettings};
+use crate::settings::{self, Settings, Theme, TransferSettings, HASH_METHODS};
 use crate::texts::{self, either, font_for, mono_font, Strings};
 use crate::ui::{
-    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, FooterTexts, MenuCommand, Page, QueueTexts,
-    RowKind, RowState, SpeedTexts, Stage,
+    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, MenuCommand, Page, RowKind, RowState, Stage,
+    TransferFacts,
 };
 use crate::{
     clipboard, dialog, jobs, log_engine, popup, signals, ui_thread, AppState, CurrentTransferState, TransferRequest,
 };
 
 /// Logical size the window opens with.
-const SIZE: (f64, f64) = (960.0, 640.0);
+const SIZE: (f64, f64) = (980.0, 680.0);
 const REFRESH: Duration = Duration::from_millis(100);
-/// How many values the speed curve shows.
-const SPEED_VALUES: usize = 50;
+/// The speed curve has a value for every so much of the way.
+const CURVE_STEP: f32 = 0.004;
+/// Share of the box it uses at the highest speed, which is right below the texts, and the round
+/// corners of the box.
+const CURVE_HEIGHT: f32 = 0.6;
+const CORNER: f32 = 14.0;
 
-const HASH_METHODS: [&str; 5] = ["xxhash3", "xxhash128", "blake3", "sha256", "md5"];
 const VERIFY_MODES: [&str; 3] = ["always", "ondifference", "never"];
 const CONFLICT_POLICIES: [&str; 5] = ["ask", "older", "rename", "skip", "overwrite"];
 const FINISH_ACTIONS: [&str; 5] = ["do_nothing", "close_app", "sleep", "hibernate", "shutdown"];
+const THEMES: [Option<Theme>; 3] = [None, Some(Theme::Dark), Some(Theme::Light)];
 
 /// The Windows handle of the window, 0 before it was first shown.
 static HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -108,11 +111,12 @@ pub struct Details {
     /// Sources were added while a transfer ran. Their files are looked up when it is over.
     search_later: Cell<bool>,
     was_active: Cell<bool>,
+    was_paused: Cell<bool>,
     /// Row of the open menu.
     menu_row: Cell<Option<Row>>,
     properties_of: RefCell<PathBuf>,
 
-    speeds: Rc<RefCell<VecDeque<f32>>>,
+    curve: Rc<RefCell<Curve>>,
     asking_about: Cell<Option<u64>>,
     /// Dropped files come one by one.
     dropped: RefCell<Vec<String>>,
@@ -141,10 +145,10 @@ impl Details {
             }
         });
         window.set_files(ModelRc::from(rows.clone()));
-        let speeds = Rc::new(RefCell::new(VecDeque::new()));
+        let curve = Rc::new(RefCell::new(Curve::default()));
         window.on_speed_curve({
-            let speeds = speeds.clone();
-            move |width, height, closed, _| curve(&speeds.borrow(), width, height, closed).into()
+            let curve = curve.clone();
+            move |width, height, closed, mirrored, _| curve.borrow().outline(width, height, closed, mirrored).into()
         });
         connect(&window);
         let details = Rc::new(Self {
@@ -162,9 +166,10 @@ impl Details {
             search: Cell::new(0),
             search_later: Cell::new(false),
             was_active: Cell::new(false),
+            was_paused: Cell::new(false),
             menu_row: Cell::new(None),
             properties_of: RefCell::default(),
-            speeds,
+            curve,
             asking_about: Cell::new(None),
             dropped: RefCell::default(),
             last_press: Cell::new(None),
@@ -228,7 +233,7 @@ impl Details {
             }
             let _ = SetForegroundWindow(hwnd);
         }
-        self.window.set_own_outline(!popup::draw_outline(hwnd, 0x003b_291e));
+        self.window.set_own_outline(!popup::draw_outline(hwnd, self.window.get_dark()));
     }
 
     pub fn hwnd(&self) -> Option<HWND> {
@@ -260,7 +265,7 @@ impl Details {
     fn tick(&self) {
         self.refresh();
         self.history.tick(self);
-        if self.window.get_dialog() == Dialog::About {
+        if self.window.get_page() == Page::Settings {
             self.about.tick(self);
         }
     }
@@ -283,59 +288,101 @@ impl Details {
         let change = self.desk.borrow_mut().follow(&transfer);
         if change == Some(Change::Transfer) {
             self.search.set(self.search.get() + 1); // a search that still runs is for another list
-            self.speeds.borrow_mut().clear();
+            self.curve.replace(Curve::default());
             self.window.set_destination(transfer.destination.clone().unwrap_or_default().into());
         }
         let follows = self.desk.borrow().follows_transfer();
         let phase = transfer.phase.filter(|_| stage == Stage::Running);
-        let speed = if follows && active { transfer.stats.current_speed_bps } else { 0 };
-        let speed_text = format_speed(speed);
-        let doing = phase.map_or_else(|| speed_text.clone(), |phase| phase_text(phase, language));
-        self.context.doing.replace(doing.clone());
+        let speed = if follows && stage == Stage::Running { transfer.stats.current_speed_bps } else { 0 };
+        let doing = phase.map_or_else(|| format_speed(speed), |phase| phase_text(phase, language));
+        self.context.doing.replace(if stage == Stage::Paused { t("duraklatıldı", "paused").into() } else { doing.clone() });
         if let Ok(config) = self.state.last_config.try_lock() {
             self.context.method.set(config.as_ref().map_or("", |config| method_name(config.hash_algorithm)));
         }
         match change {
             Some(Change::Transfer | Change::List) => self.rows.reset(self.desk.borrow().rows().len()),
+            _ if self.was_paused.replace(stage == Stage::Paused) != (stage == Stage::Paused) => self.rows.all_changed(),
             Some(Change::Rows(rows)) => rows.into_iter().for_each(|row| self.rows.changed(row)),
             None => {}
         }
-        if follows && active && stage == Stage::Running && transfer.status == "transferring" {
-            let mut speeds = self.speeds.borrow_mut();
-            speeds.push_back(speed as f32);
-            if speeds.len() > SPEED_VALUES {
-                speeds.pop_front();
-            }
-            self.window.set_speed_version(self.window.get_speed_version() + 1);
-        }
-
         let desk = self.desk.borrow();
         let stats = if follows { transfer.stats.clone() } else { totals(desk.files()) };
-        let direct_io = self.settings.borrow().transfer.as_ref().is_some_and(|transfer| transfer.direct_io);
+        let share = stats.overall_percentage.clamp(0.0, 100.0) / 100.0;
+        if follows && stage == Stage::Running && transfer.status == "transferring" {
+            self.curve.borrow_mut().add(share, speed as f32);
+            self.window.set_speed_version(self.window.get_speed_version() + 1);
+        }
+        let has_run = follows && matches!(stage, Stage::Completed | Stage::Failed | Stage::Canceled);
+        if (has_run || (follows && stage == Stage::Paused)) && self.curve.borrow_mut().finish(share) {
+            self.window.set_speed_version(self.window.get_speed_version() + 1);
+        }
+        let asking = transfer.active_conflict.is_some() && !canceling;
+        let headline = if active || has_run {
+            transfer_headline(&transfer, stage, asking, language)
+        } else {
+            list_headline(&desk, stats.total_bytes, language)
+        };
         let destination = self.window.get_destination();
-        let title = format!("{}: {}", t("Aktarım", "Active Batch"), batch_name(&desk, &destination, language));
-        let route = format!(
-            "{}: {} • Direct I/O: {}",
-            t("Hedef", "Destination"),
-            if destination.is_empty() { t("Seçilmedi", "Not Selected") } else { &destination },
-            if direct_io { t("Açık", "Active") } else { t("Kapalı", "Standard") },
-        );
-        let count = desk.count();
-        self.window.set_file_count(count as i32);
-        self.window.set_queue(QueueTexts {
-            title_font: font_for(&title, language, "Segoe UI").into(),
-            title: title.into(),
-            route_font: font_for(&route, language, mono_font()).into(),
+        let route = match desk.sources.as_slice() {
+            [] => t("Dosyaları aşağıya sürükle ya da ekle.", "Drag files below or add them.").to_string(),
+            _ if has_run => {
+                let (done, all) = (format_bytes(stats.transferred_bytes), format_bytes(stats.total_bytes));
+                let average = format!("{} {}", t("ortalama", "average"), format_speed(stats.average_speed_bps));
+                // Unknown when the window was opened only afterwards.
+                let peak = match self.curve.borrow().peak {
+                    peak if peak > 0.0 => format!(", {} {}", t("en yüksek", "peak"), format_speed(peak as u64)),
+                    _ => String::new(),
+                };
+                format!("{done} / {all}, {average}{peak}")
+            }
+            [first, others @ ..] => {
+                let more = match others.len() {
+                    0 => String::new(),
+                    count => format!(" (+{count})"),
+                };
+                // Before the start the target is in its own box.
+                let target = if active { format!(" → {destination}") } else { String::new() };
+                format!("{first}{more}{target}")
+            }
+        };
+        let direct_io = match self.state.last_config.try_lock() {
+            Ok(config) if active => config.as_ref().is_some_and(|config| config.direct_io),
+            _ => self.transfer_settings().direct_io,
+        };
+        let remaining = format_eta(if active { stats.eta_seconds } else { 0 }, strings);
+        self.window.set_facts(TransferFacts {
+            headline_font: font_for(&headline, language, "Segoe UI").into(),
+            headline: headline.into(),
+            route_font: font_for(&route, language, "Segoe UI").into(),
             route: route.into(),
-            speed_is_phase: phase.is_some(),
+            percent: if active || has_run { format_percent(share * 100.0, language) } else { String::new() }.into(),
             speed: doing.into(),
-            completed: format!("{} {}", stats.completed_files, t("dosya tamamlandı", "files completed")).into(),
-            count: match desk.selected_count() {
-                0 => format!("{count} {}", t("öğe kuyrukta", "items in queue")),
-                selected => format!("{selected} / {count} {}", t("seçildi", "selected")),
+            average: format_speed(stats.average_speed_bps).into(),
+            // Unknown at first when the window opens during a transfer.
+            peak: Some(self.curve.borrow().peak).filter(|&peak| peak > 0.0).map_or("-".into(), |peak| format_speed(peak as u64).into()),
+            remaining_font: font_for(&remaining, language, "Segoe UI").into(),
+            remaining: remaining.into(),
+            transferred: format!("{} / {}", format_bytes(stats.transferred_bytes), format_bytes(stats.total_bytes)).into(),
+            files: format!("{} / {}", stats.completed_files, stats.total_files).into(),
+            reading: if direct_io { "Direct I/O" } else { "Overlapped" }.into(),
+        });
+        self.window.set_fraction(share);
+        self.window.set_has_run(has_run);
+        self.window.set_calculating(stage == Stage::Running && transfer.status == "scanning");
+        self.window.set_bar_state(match stage {
+            Stage::Paused if follows => BarState::Paused,
+            Stage::Canceled if follows => BarState::Canceled,
+            Stage::Failed if follows => BarState::Failed,
+            _ => BarState::Normal,
+        });
+        let count = desk.count();
+        self.window.set_list_title(
+            match desk.selected_count() {
+                0 => format!("{count} {}", t("dosya", "files")),
+                selected => format!("{selected} / {count} {}", t("seçili", "selected")),
             }
             .into(),
-        });
+        );
         self.window.set_active(active);
         self.window.set_paused(stage == Stage::Paused);
         self.window.set_can_start(!active && !desk.sources.is_empty());
@@ -347,49 +394,18 @@ impl Details {
         let waiting = match (queue.count, &queue.next) {
             (0, _) => String::new(),
             (count, next) if language == "tr" => {
-                format!("Sırada {count} iş var — sonraki: {}", next.as_deref().unwrap_or_default())
+                format!("Sırada {count} iş var. Sonraki: {}", next.as_deref().unwrap_or_default())
             }
-            (count, next) => format!("{count} job(s) queued — next: {}", next.as_deref().unwrap_or_default()),
+            (count, next) => format!("{count} job(s) are waiting. Next: {}", next.as_deref().unwrap_or_default()),
         };
         let failures = match queue.failures {
             0 => String::new(),
-            count if language == "tr" => format!("Önceki işlerde {count} hata var, Geçmiş'e bakın"),
+            count if language == "tr" => format!("Önceki işlerde {count} hata var, Geçmiş'e bak"),
             count => format!("{count} error(s) in earlier jobs, see History"),
         };
         self.window.set_waiting(waiting.into());
         self.window.set_earlier_failures(failures.into());
         self.window.set_pinned(self.state.is_pinned());
-
-        let percentage = stats.overall_percentage.clamp(0.0, 100.0);
-        let remaining = format_eta(if active { stats.eta_seconds } else { 0 }, strings);
-        self.window.set_footer(FooterTexts {
-            state: match stage {
-                Stage::Paused if follows => BarState::Paused,
-                Stage::Canceled if follows => BarState::Canceled,
-                _ => BarState::Normal,
-            },
-            fraction: percentage / 100.0,
-            transferred: format_bytes(stats.transferred_bytes).into(),
-            total: format!("/ {}", format_bytes(stats.total_bytes)).into(),
-            remaining_font: font_for(&remaining, language, mono_font()).into(),
-            remaining: remaining.as_str().into(),
-            files: format!("({}/{})", stats.completed_files, stats.total_files).into(),
-            percent: format!("{percentage:.1}%").into(),
-        });
-        let peak = self.speeds.borrow().iter().copied().fold(0.0, f32::max);
-        self.window.set_speed(SpeedTexts {
-            speed: speed_text.into(),
-            peak: match peak {
-                peak if peak > 0.0 => format!("{}: {}", t("En yüksek", "Peak"), format_speed(peak as u64)),
-                _ => format!("{}: —", t("En yüksek", "Peak")),
-            }
-            .into(),
-            average: format_speed(stats.average_speed_bps).into(),
-            queue: if direct_io { "Direct I/O" } else { "Overlapped" }.into(),
-            hash: self.window.get_hash_method(),
-            remaining_font: font_for(&remaining, language, mono_font()).into(),
-            remaining: remaining.into(),
-        });
         self.ask_about_conflict(&transfer, canceling, language);
         drop(transfer);
 
@@ -407,6 +423,8 @@ impl Details {
         if let Some(conflict) = conflict {
             self.window.set_apply_to_all(false);
             self.window.set_conflict(conflict_texts(conflict, language));
+            // The question is on the first page.
+            self.window.set_page(Page::Queue);
         }
         self.window.set_asking(conflict.is_some());
     }
@@ -506,7 +524,7 @@ impl Details {
         self.search.set(self.search.get() + 1);
         self.search_later.set(false);
         self.desk.borrow_mut().clear();
-        self.speeds.borrow_mut().clear();
+        self.curve.replace(Curve::default());
         self.window.set_speed_version(self.window.get_speed_version() + 1);
         // Nothing of the last transfer is left to show, also not on the taskbar.
         if let Ok(mut transfer) = self.state.transfer_state.try_lock() {
@@ -667,9 +685,9 @@ impl Details {
         self.window.set_properties(FileFacts {
             name_font: font(&name, "Segoe UI"),
             name: name.into(),
-            source_font: font(&source_text, mono_font()),
+            source_font: font(&source_text, "Segoe UI"),
             source: source_text.as_ref().into(),
-            target_font: font(&target_text, mono_font()),
+            target_font: font(&target_text, "Segoe UI"),
             target: if self.window.get_destination().is_empty() { "-" } else { &target_text }.into(),
             size: size.map_or("-".to_string(), format_bytes).into(),
             bytes: size.map_or(String::new(), |size| format!("{} B", grouped(size, language))).into(),
@@ -679,7 +697,7 @@ impl Details {
                 RowState::Current => t("Kopyalanıyor", "Copying"),
                 RowState::Failed => t("Başarısız", "Failed"),
                 RowState::Skipped => t("Atlandı", "Skipped"),
-                RowState::Waiting => t("Kuyrukta", "Queued"),
+                RowState::Waiting => t("Bekliyor", "Waiting"),
             }
             .into(),
             attempts: match file.map_or(0, |file| file.retry_attempts) {
@@ -786,9 +804,9 @@ impl Details {
             Page::Settings => {
                 self.load_settings();
                 look_up_context_menu();
+                self.about.opened(self);
             }
-            Page::Verify => self.load_settings(),
-            _ => {}
+            Page::Queue => self.load_settings(),
         }
     }
 
@@ -829,14 +847,21 @@ impl Details {
         let index = |values: &[&str], value: &str| values.iter().position(|v| *v == value).unwrap_or(0) as i32;
         let window = &self.window;
         window.set_direct_io(transfer.direct_io);
-        window.set_hash_index(index(&HASH_METHODS, &transfer.hash_algorithm));
-        window.set_hash_method(
-            ["xxHash3-64", "xxHash3-128", "BLAKE3", "SHA-256", "MD5"][window.get_hash_index() as usize].into(),
-        );
+        window.set_hash_index(transfer.hash_index() as i32);
+        window.set_hash_method(HASH_METHODS[transfer.hash_index()].1.into());
         window.set_verify_mode(index(&VERIFY_MODES, &transfer.verify_mode));
         window.set_conflict_policy(index(&CONFLICT_POLICIES, &transfer.conflict_policy));
         window.set_on_finish(index(&FINISH_ACTIONS, &transfer.on_finish));
         window.set_remember(self.settings.borrow().remember);
+        let theme = self.settings.borrow().theme;
+        window.set_theme(THEMES.iter().position(|t| *t == theme).unwrap_or(0) as i32);
+        let dark = self.settings.borrow().is_dark();
+        if window.get_dark() != dark {
+            window.set_dark(dark);
+            if let Some(hwnd) = self.hwnd() {
+                popup::draw_outline(hwnd, dark);
+            }
+        }
 
         let language = texts::for_user(&self.settings.borrow());
         if self.language.replace(language).0 != language.0 || window.get_copy_text().is_empty() {
@@ -853,18 +878,17 @@ impl Details {
         window.set_copy_text(strings.copy.into());
         window.set_move_text(strings.move_files.into());
         window.set_close_text(strings.close.into());
-        window.set_about_text(strings.about.into());
         window.set_labels(labels(language, strings));
         let languages = texts::all();
         window.set_language(languages.iter().position(|l| l.code == language).unwrap_or(0) as i32);
-        let names = languages.iter().map(|l| choice(&format!("{} ({})", l.native_name, l.code), l.code));
+        let names = languages.iter().map(|l| choice(&l.native_name, l.code));
         window.set_languages(ModelRc::new(VecModel::from_iter(names)));
         let methods = [
-            format!("xxHash3-64 (SIMD 30 GB/s - {})", either(language, "Önerilen", "Recommended")),
-            "xxHash3-128 (SIMD 30 GB/s - 128-bit)".to_string(),
-            format!("BLAKE3 ({} 5.2 GB/s)", either(language, "Kriptografik", "Cryptographic")),
-            format!("SHA-256 ({} 450 MB/s)", either(language, "Standart", "Standard")),
-            format!("MD5 ({})", either(language, "Uyumluluk", "Compatibility")),
+            format!("xxHash3-64, {}", either(language, "en hızlı, önerilen", "fastest, recommended")),
+            format!("xxHash3-128, {}", either(language, "hızlı, daha uzun", "fast, longer")),
+            format!("BLAKE3, {}", either(language, "kriptografik", "cryptographic")),
+            format!("SHA-256, {}", either(language, "yaygın standart", "common standard")),
+            format!("MD5, {}", either(language, "eski programlar için", "for older programs")),
         ];
         window.set_hash_methods(ModelRc::new(VecModel::from_iter(methods.iter().map(|m| choice(m, language)))));
         self.about.show_texts(self);
@@ -1004,7 +1028,7 @@ fn connect(window: &DetailsWindow) {
     window.on_command(|command| with(|d| d.command(command)));
     window.on_show_properties_file(|| with(|d| d.show_in_folder(d.properties_of.borrow().clone())));
 
-    window.on_hash_chosen(|i| with(|d| d.change_transfer_settings(|s| s.hash_algorithm = HASH_METHODS[i as usize].into())));
+    window.on_hash_chosen(|i| with(|d| d.change_transfer_settings(|s| s.hash_algorithm = HASH_METHODS[i as usize].0.into())));
     window.on_verify_mode_chosen(|i| with(|d| d.change_transfer_settings(|s| s.verify_mode = VERIFY_MODES[i as usize].into())));
     window.on_conflict_policy_chosen(|i| {
         with(|d| d.change_transfer_settings(|s| s.conflict_policy = CONFLICT_POLICIES[i as usize].into()))
@@ -1015,15 +1039,10 @@ fn connect(window: &DetailsWindow) {
     window.on_language_chosen(|i| {
         with(|d| d.change_settings(|s| s.language = Some(texts::all()[i as usize].code.to_string())))
     });
+    window.on_theme_chosen(|i| with(|d| d.change_settings(|s| s.theme = THEMES[i as usize])));
     window.on_register_menu(|| with(|d| d.change_context_menu(true)));
     window.on_unregister_menu(|| with(|d| d.change_context_menu(false)));
 
-    window.on_open_about(|| {
-        with(|d| {
-            d.window.set_dialog(Dialog::About);
-            d.about.opened(d);
-        })
-    });
     window.on_update_check(|| with(|d| d.about.check(d)));
     window.on_update_download(|| with(|d| d.about.download(d)));
     window.on_update_install_staged(|| with(|d| d.about.install_staged(d)));
@@ -1047,7 +1066,7 @@ fn connect(window: &DetailsWindow) {
 
 /// An entry of a selection list.
 fn choice(text: &str, language: &str) -> Choice {
-    Choice { text: text.into(), font: font_for(text, language, mono_font()).into() }
+    Choice { text: text.into(), font: font_for(text, language, "Segoe UI").into() }
 }
 
 fn method_name(method: HashAlgorithm) -> &'static str {
@@ -1061,13 +1080,31 @@ fn method_name(method: HashAlgorithm) -> &'static str {
     }
 }
 
-/// Name of the list: its target folder, or what is in it.
-fn batch_name(desk: &Desk, destination: &str, language: &str) -> String {
-    match desk.sources.as_slice() {
-        _ if !destination.is_empty() => last_part(destination).to_string(),
-        [] => either(language, "Hazır (Beklemede)", "Ready (Idle)").to_string(),
-        [source] => last_part(source).to_string(),
-        sources => format!("{} {}", sources.len(), either(language, "Klasör/Öğe Seçildi", "Items Staged")),
+/// What the running or finished transfer is about, in one line.
+fn transfer_headline(transfer: &CurrentTransferState, stage: Stage, asking: bool, language: &str) -> String {
+    let t = |turkish, english| either(language, turkish, english).to_string();
+    let stats = &transfer.stats;
+    match stage {
+        _ if asking => t("Cevabını bekliyor", "Waiting for your answer"),
+        Stage::Paused => t("Duraklatıldı", "Paused"),
+        Stage::Completed if stats.skipped_files > 0 => {
+            format!("{}, {} {}", t("Bitti", "Done"), stats.skipped_files, t("dosya atlandı", "file(s) skipped"))
+        }
+        Stage::Completed => t("Bitti, hepsi yerinde", "Done, everything has arrived"),
+        Stage::Canceled => t("İptal edildi", "Canceled"),
+        Stage::Failed => failure_text(stats.failed_files, language),
+        _ if transfer.status == "scanning" => t("Dosyalar hesaplanıyor…", "Looking up the files…"),
+        _ if stats.current_file_name.is_empty() => t("Başlıyor…", "Starting…"),
+        _ => last_part(&stats.current_file_name).to_string(),
+    }
+}
+
+/// What waits on the list for a start.
+fn list_headline(desk: &Desk, size: u64, language: &str) -> String {
+    match (desk.files().len(), desk.sources.len()) {
+        (0, 0) => either(language, "Ne kopyalayalım?", "What shall we copy?").to_string(),
+        (0, sources) => format!("{sources} {}", either(language, "öğe hazır", "item(s) ready")),
+        (files, _) => format!("{files} {}, {}", either(language, "dosya hazır", "file(s) ready"), format_bytes(size)),
     }
 }
 
@@ -1121,7 +1158,7 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
                     RowState::Current => context.doing.borrow().as_str().into(),
                     RowState::Failed => t("Hata", "Failed").into(),
                     RowState::Skipped => t("Atlandı", "Skipped").into(),
-                    RowState::Waiting => "0 B/s".into(),
+                    RowState::Waiting => t("Bekliyor", "Waiting").into(),
                 },
                 fraction: if state == RowState::Current { share(files.copied, files.size) } else { 0.0 },
                 selected: files.selected == files.files,
@@ -1133,8 +1170,11 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
         }
         Row::File(index) => {
             let file = &desk.files()[index];
+            let inside = desk.belongs_to_folder(index);
             let name = match file.relative_path.to_string_lossy() {
                 name if name.is_empty() => last_part(&file.src_path.to_string_lossy()).to_string(),
+                // The name of the folder is in the row above.
+                name if inside => name.split_once(['\\', '/']).map_or(name.to_string(), |(_, rest)| rest.to_string()),
                 name => name.to_string(),
             };
             let state = match file.status {
@@ -1153,17 +1193,19 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
                 size: format_bytes(file.size).into(),
                 state,
                 note: match state {
-                    RowState::Done if file.dst_hash.is_some() => format!("{} Match", context.method.get()).into(),
-                    RowState::Done => t("Tamamlandı", "Completed").into(),
+                    RowState::Done if file.dst_hash.is_some() => {
+                        format!("{} ({})", t("Doğrulandı", "Verified"), context.method.get()).into()
+                    }
+                    RowState::Done => t("Kopyalandı", "Copied").into(),
                     RowState::Current => context.doing.borrow().as_str().into(),
                     RowState::Failed => file.error_message.as_deref().unwrap_or(t("Başarısız", "Failed")).into(),
                     RowState::Skipped => t("Atlandı", "Skipped").into(),
                     RowState::Waiting if file.status == FileItemStatus::Canceled => t("İptal Edildi", "Canceled").into(),
-                    RowState::Waiting => t("Kuyrukta", "Queued").into(),
+                    RowState::Waiting => t("Bekliyor", "Waiting").into(),
                 },
                 fraction: if state == RowState::Current { share(file.bytes_transferred, file.size) } else { 0.0 },
                 selected: desk.is_selected(row),
-                inside: desk.belongs_to_folder(index),
+                inside,
                 ..Default::default()
             }
         }
@@ -1186,22 +1228,60 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
     }
 }
 
-/// Outline of the speed curve in pixels. It fills the height at the highest value, or at 50 MB/s.
-fn curve(speeds: &VecDeque<f32>, width: f32, height: f32, closed: bool) -> String {
-    if speeds.len() < 2 {
-        return String::new();
+/// The speed at every point of the way.
+#[derive(Default)]
+struct Curve {
+    /// Share of the bytes from 0 to 1, and bytes per second there.
+    points: Vec<(f32, f32)>,
+    peak: f32,
+}
+
+impl Curve {
+    fn add(&mut self, share: f32, speed: f32) {
+        self.peak = self.peak.max(speed);
+        let before = self.points.len().checked_sub(2).map(|i| self.points[i].0);
+        match self.points.last_mut() {
+            Some(last) if share < last.0 => {} // a retry begins earlier; its files are not in order
+            // The last point moves along until it is far enough from the one before.
+            Some(last) if before.is_some_and(|before| share - before < CURVE_STEP) => {
+                *last = (share, last.1 * 0.7 + speed * 0.3);
+            }
+            _ => self.points.push((share, speed)),
+        }
     }
-    let highest = speeds.iter().copied().fold(50.0 * 1_048_576.0, f32::max);
-    let step = width / (speeds.len() - 1) as f32;
-    let mut outline = String::new();
-    for (i, speed) in speeds.iter().enumerate() {
-        let letter = if i == 0 { 'M' } else { 'L' };
-        outline += &format!("{letter}{:.1} {:.1} ", i as f32 * step, height - speed / highest * (height - 8.0));
+
+    /// Goes on to where the transfer stands: the last files are quicker than the updates.
+    fn finish(&mut self, share: f32) -> bool {
+        let last = self.points.last().copied().filter(|last| last.0 < share);
+        self.points.extend(last.map(|last| (share, last.1)));
+        last.is_some()
     }
-    if closed {
-        outline += &format!("L{width:.1} {height:.1} L0 {height:.1} Z");
+
+    /// In pixels, in the lower part of the box: the texts are above it. `mirrored` starts on the right.
+    fn outline(&self, width: f32, height: f32, closed: bool, mirrored: bool) -> String {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else { return String::new() };
+        if self.points.len() < 2 {
+            return String::new();
+        }
+        let highest = self.points.iter().map(|point| point.1).fold(50.0 * 1_048_576.0, f32::max);
+        let x = |share: f32| if mirrored { width - share * width } else { share * width };
+        let rise = |speed: f32| speed / highest * height * CURVE_HEIGHT;
+        let mut outline = String::new();
+        for (i, &(share, speed)) in self.points.iter().enumerate() {
+            let letter = if i == 0 { 'M' } else { 'L' };
+            outline += &format!("{letter}{:.1} {:.1} ", x(share), height - rise(speed));
+        }
+        if closed {
+            // Down, back along the lower edge and up again, around the corners of the box.
+            let inwards = if mirrored { -1.0 } else { 1.0 };
+            let corner = |share: f32, speed| (CORNER - share * width).min(rise(speed)).clamp(0.0, last.0 * width / 2.0);
+            let (front, behind) = (corner(1.0 - last.0, last.1), corner(first.0, first.1));
+            let (end, start) = (x(last.0), x(first.0));
+            outline += &format!("L{end:.1} {:.1} Q{end:.1} {height:.1} {:.1} {height:.1} ", height - front, end - inwards * front);
+            outline += &format!("L{:.1} {height:.1} Q{start:.1} {height:.1} {start:.1} {:.1} Z", start + inwards * behind, height - behind);
+        }
+        outline
     }
-    outline
 }
 
 /// A number the way the language writes it: 1.234.567 or 1,234,567.
@@ -1254,9 +1334,9 @@ mod tests {
         ]);
         let rows: Vec<FileRow> = desk.rows().iter().map(|&row| file_row(&desk, row, &context("tr"))).collect();
         let notes: Vec<&str> = rows.iter().map(|row| row.note.as_str()).collect();
-        assert_eq!(notes, ["1.5 GB/s", "1.5 GB/s", "BLAKE3 Match", "Tamamlandı", "dolu"]);
+        assert_eq!(notes, ["1.5 GB/s", "1.5 GB/s", "Doğrulandı (BLAKE3)", "Kopyalandı", "dolu"]);
         assert_eq!((rows[0].count.as_str(), rows[0].fraction), ("2/3", 0.75));
-        assert_eq!((rows[1].name.as_str(), rows[1].fraction, rows[1].inside), (r"Proje\a.txt", 0.25, true));
+        assert_eq!((rows[1].name.as_str(), rows[1].fraction, rows[1].inside), ("a.txt", 0.25, true));
         assert_eq!((rows[4].file_kind, rows[4].state, rows[4].inside), (FileKind::Video, RowState::Failed, false));
     }
 
@@ -1268,19 +1348,46 @@ mod tests {
     }
 
     #[test]
-    fn the_list_is_named_after_its_target() {
-        let desk = desk(vec![]);
-        assert_eq!(batch_name(&desk, r"E:\Yedekler\2026\", "tr"), "2026");
-        assert_eq!(batch_name(&desk, "", "tr"), "2 Klasör/Öğe Seçildi");
-        assert_eq!(batch_name(&Desk::default(), "", "en"), "Ready (Idle)");
+    fn the_headline_says_what_waits_or_runs() {
+        assert_eq!(list_headline(&Desk::default(), 0, "tr"), "Ne kopyalayalım?");
+        assert_eq!(list_headline(&desk(vec![]), 0, "en"), "2 item(s) ready");
+        let files = vec![file(1, r"D:\Proje\a.txt", FileItemStatus::Pending)];
+        assert_eq!(list_headline(&desk(files), 100, "tr"), "1 dosya hazır, 100.0 B");
+
+        let mut transfer = CurrentTransferState { status: "transferring".into(), ..Default::default() };
+        transfer.stats.current_file_name = r"Proje\a.txt".into();
+        assert_eq!(transfer_headline(&transfer, Stage::Running, false, "tr"), "a.txt");
+        assert_eq!(transfer_headline(&transfer, Stage::Running, true, "tr"), "Cevabını bekliyor");
+        transfer.stats.failed_files = 3;
+        assert_eq!(transfer_headline(&transfer, Stage::Failed, false, "tr"), "3 dosya aktarılamadı");
     }
 
     #[test]
-    fn the_speed_curve_fits_its_box() {
-        let speeds = VecDeque::from([0.0, 100.0 * 1_048_576.0]);
-        assert_eq!(curve(&speeds, 200.0, 48.0, false), "M0.0 48.0 L200.0 8.0 ");
-        assert!(curve(&speeds, 200.0, 48.0, true).ends_with("L200.0 48.0 L0 48.0 Z"));
-        assert_eq!(curve(&VecDeque::from([5.0]), 200.0, 48.0, false), "");
+    fn the_speed_curve_goes_as_far_as_the_transfer() {
+        let mut curve = Curve::default();
+        assert_eq!(curve.outline(200.0, 100.0, true, false), "");
+        curve.add(0.0, 0.0);
+        curve.add(0.5, 100.0 * 1_048_576.0);
+        assert_eq!(curve.outline(200.0, 100.0, false, false), "M0.0 100.0 L100.0 40.0 ");
+        assert_eq!(curve.outline(200.0, 100.0, false, true), "M200.0 100.0 L100.0 40.0 ");
+        let closed = curve.outline(200.0, 100.0, true, false);
+        assert!(closed.ends_with("L100.0 100.0 Q100.0 100.0 100.0 100.0 L0.0 100.0 Q0.0 100.0 0.0 100.0 Z"), "{closed}");
+        curve.add(1.0, 100.0 * 1_048_576.0);
+        assert!(curve.outline(200.0, 100.0, true, false).contains("L200.0 86.0 Q200.0 100.0 186.0 100.0 "));
+    }
+
+    #[test]
+    fn the_speed_curve_stays_small_during_long_transfers() {
+        let mut curve = Curve::default();
+        (0..=100_000).for_each(|i| curve.add(i as f32 / 100_000.0, i as f32));
+        assert!(curve.points.len() < 300, "{} points", curve.points.len());
+        assert_eq!((curve.points.last().unwrap().0, curve.peak), (1.0, 100_000.0));
+        curve.add(0.2, 5.0);
+        assert_eq!(curve.points.last().unwrap().0, 1.0);
+        assert!(!curve.finish(1.0));
+        let mut short = Curve::default();
+        short.add(0.3, 7.0);
+        assert!(short.finish(1.0) && short.points[1] == (1.0, 7.0));
     }
 
     #[test]

@@ -1,50 +1,36 @@
-// The large window: title bar, pages, and the running transfer at the bottom. Its look follows the
-// web version it replaced.
+// The large window: a title bar with the three pages, and the pages themselves.
 
-import { Button, Dir, DragArea, Fonts, Icon } from "common.slint";
+import { CheckBox, Dir, DragArea, Fonts, QuietButton } from "common.slint";
 import { ConflictQuestion, ConflictTexts, Labels } from "conflict.slint";
-import { About, AboutTexts, FileFacts, FileMenu, FileProperties, MenuCommand, UpdateStep } from "dialogs.slint";
+import { FileFacts, FileMenu, FileProperties, MenuCommand } from "dialogs.slint";
 import { HistoryFileRow, HistoryPage, SessionRow, SessionTexts } from "history.slint";
 import { Icons } from "icons.slint";
-import { SettingsPage, SpeedPage, SpeedTexts, VerifyPage } from "pages.slint";
-import { FileRow, QueuePage, QueueTexts } from "queue.slint";
-import { Backdrop, Badge, Choice, Label, Line, Say } from "widgets.slint";
+import { Look } from "look.slint";
+import { ConflictSelect, FinishSelect, SettingsPage, VerifySelect } from "pages.slint";
+import { FileList, FileRow } from "queue.slint";
+import { BarState, TransferBox, TransferFacts } from "transfer.slint";
+import { AboutTexts, UpdateStep } from "version.slint";
+import { Backdrop, Choice, Fill, Label, Line, Say, Setting } from "widgets.slint";
 
-export enum Page { queue, speed, verify, settings, history }
-export enum Dialog { none, menu, properties, about }
-export enum BarState { normal, paused, canceled }
+export enum Page { queue, history, settings }
+export enum Dialog { none, menu, properties }
 
-/// The bottom line and what else follows the transfer on every page.
-export struct FooterTexts {
-    state: BarState,
-    fraction: float,
-    transferred: string,
-    total: string,
-    remaining: string,
-    remaining-font: string,
-    files: string,
-    percent: string,
-}
-
-component TitleButton inherits Button {
-    width: 26px;
-    height: 26px;
-    icon-size: 14px;
-    inset: 6px;
-    radius: 8px;
-    color: transparent;
-    hover-color: #1e293b99;
-    outline-color: transparent;
-    text-color: #94a3b8;
-    hover-text-color: white;
+component TitleButton inherits QuietButton {
+    width: 34px;
+    height: 30px;
+    icon-size: 15px;
+    inset: 9px;
 }
 
 component Tab inherits FocusScope {
     in property <string> text;
-    in property <string> outline;
     in property <bool> active;
+    /// The tab fills with the running transfer, which it keeps in sight on the other pages.
+    in property <float> fraction;
+    in property <color> filling;
     callback clicked;
-    height: 36px;
+    width: label.preferred-width + 28px;
+    height: 32px;
     focus-on-click: false;
     accessible-role: tab;
     accessible-label: root.text;
@@ -59,30 +45,23 @@ component Tab inherits FocusScope {
         reject
     }
     Rectangle {
-        border-radius: 12px;
-        border-width: root.has-focus ? 1px : 0px;
-        border-color: #a5b4fc;
-        background: root.active ? #2563eb : touch.has-hover ? #111827 : transparent;
-        drop-shadow-blur: root.active ? 12px : 0px;
-        drop-shadow-offset-y: root.active ? 4px : 0px;
-        drop-shadow-color: #2563eb40;
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Look.focus;
+        background: root.active ? Look.raised : touch.has-hover ? Look.raised.with-alpha(0.5) : transparent;
+        clip: true;
+        Fill {
+            fraction: root.fraction;
+            radius: 8px;
+            tint: root.filling;
+        }
     }
-    Icon {
-        x: Dir.x(14px, self.width, root.width);
-        width: 16px;
-        height: 16px;
-        outline: root.outline;
-        stroke: label.color;
-    }
-    label := Label {
-        x: Dir.x(42px, self.width, root.width);
-        width: root.width - 50px;
+    label := Text {
         accessible-role: none; // the tab says it
         text: root.text;
-        color: root.active ? white : touch.has-hover ? #f1f5f9 : #94a3b8;
-        font-size: 12px;
+        color: root.active || touch.has-hover ? Look.text : Look.soft;
+        font-size: 14px;
         font-weight: 600;
-        letter-spacing: 0.2px;
     }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -92,13 +71,13 @@ component Tab inherits FocusScope {
 
 export component DetailsWindow inherits Window {
     in property <bool> rtl <=> Dir.rtl;
+    in property <bool> dark <=> Look.dark;
     in property <bool> turkish <=> Say.turkish;
     in property <string> mono-font <=> Fonts.mono;
     in property <string> text-font;
     in property <bool> pinned;
     in property <bool> own-outline;
     in property <string> close-text;
-    in property <string> about-text;
     in property <string> hash-method;
     in-out property <Page> page;
     in-out property <Dialog> dialog;
@@ -107,25 +86,32 @@ export component DetailsWindow inherits Window {
     in property <string> waiting;
     in property <string> earlier-failures;
 
-    // Files
-    in property <int> file-count;
-    in property <QueueTexts> queue;
-    in property <[FileRow]> files;
-    in-out property <string> destination;
+    // The transfer
+    in property <TransferFacts> facts;
     in property <bool> active;
+    in property <bool> has-run;
     in property <bool> paused;
+    in property <bool> calculating;
+    in property <BarState> bar-state;
+    in property <float> fraction;
+    in property <int> speed-version;
+    pure callback speed-curve(float, float, bool, bool, int) -> string;
+    in-out property <string> destination;
     in property <bool> can-start;
     in property <bool> can-retry;
-    in property <bool> any-selected;
-    in property <bool> all-selected;
-    in property <bool> dropping;
     in property <string> copy-text;
     in property <string> move-text;
     in property <Labels> labels;
-    in property <FooterTexts> footer;
-    out property <Point> target-position: queue-page.target-position;
-    out property <length> target-width: queue-page.target-width;
-    out property <length> target-height: queue-page.target-height;
+    out property <Point> target-position: transfer.target-position;
+    out property <length> target-width: transfer.target-width;
+    out property <length> target-height: transfer.target-height;
+
+    // Files
+    in property <string> list-title;
+    in property <[FileRow]> files;
+    in property <bool> any-selected;
+    in property <bool> all-selected;
+    in property <bool> dropping;
 
     // Menu and properties of a file
     in property <bool> menu-on-row;
@@ -133,17 +119,13 @@ export component DetailsWindow inherits Window {
     in-out property <Point> menu-at;
     in property <FileFacts> properties;
 
-    // Speed
-    in property <SpeedTexts> speed;
-    in property <int> speed-version;
-    pure callback speed-curve(float, float, bool, int) -> string;
-
-    // Verification and settings
+    // Settings
     in property <[Choice]> hash-methods;
     in property <int> hash-index;
     in property <int> verify-mode;
     in property <[Choice]> languages;
     in property <int> language;
+    in property <int> theme;
     in property <bool> direct-io;
     in property <int> conflict-policy;
     in property <int> on-finish;
@@ -202,6 +184,7 @@ export component DetailsWindow inherits Window {
     callback hash-chosen(int);
     callback verify-mode-chosen(int);
     callback language-chosen(int);
+    callback theme-chosen(int);
     callback direct-io-toggled;
     callback conflict-policy-chosen(int);
     callback on-finish-chosen(int);
@@ -222,7 +205,6 @@ export component DetailsWindow inherits Window {
     callback history-show-file(int);
     callback history-copy-hash(int);
 
-    callback open-about;
     callback update-mail;
     callback update-check;
     callback update-download;
@@ -236,11 +218,11 @@ export component DetailsWindow inherits Window {
     resize-border-width: 5px;
     always-on-top: root.pinned;
     default-font-family: root.text-font;
-    background: #070a12;
-    preferred-width: 960px;
-    preferred-height: 640px;
-    min-width: 940px;
-    min-height: 480px;
+    background: Look.ground;
+    preferred-width: 980px;
+    preferred-height: 680px;
+    min-width: 860px;
+    min-height: 520px;
 
     function open(page: Page) {
         root.page = page;
@@ -264,286 +246,203 @@ export component DetailsWindow inherits Window {
                     mouse-cursor: default;
                     drag => { root.drag(); }
                 }
-                Image {
-                    x: Dir.x(17px, self.width, parent.width);
-                    width: 20px;
-                    height: 20px;
-                    source: @image-url("../icons/64x64.png");
-                }
-                app-name := Text {
-                    x: Dir.x(47px, self.width, parent.width);
-                    text: "DeepNode Copy";
-                    color: #f1f5f9;
-                    font-size: 12px;
-                    font-weight: 600;
-                }
-                subtitle := Text {
-                    x: Dir.x(57px + app-name.width, self.width, parent.width);
-                    text: "— Multi-Station Engine";
-                    color: #94a3b8;
-                    font-size: 11px;
-                    font-family: Fonts.mono;
-                }
-                hash := Badge {
-                    x: Dir.x(67px + app-name.width + subtitle.width, self.width, parent.width);
-                    height: 22px;
-                    border-radius: 11px;
-                    dot: true;
-                    text-size: 11px;
-                    font: Fonts.mono;
-                    tone: #34d399;
-                    text: root.hash-method;
-                }
-                if root.direct-io: Badge {
-                    x: Dir.x(75px + app-name.width + subtitle.width + hash.width, self.width, parent.width);
-                    height: 22px;
-                    border-radius: 11px;
-                    text-size: 11px;
-                    font: Fonts.mono;
-                    tone: #60a5fa;
-                    outline: Icons.zap;
-                    text: "Direct I/O";
+                Rectangle {
+                    x: Dir.x(16px, self.width, parent.width);
+                    width: pages.preferred-width;
+                    pages := Line {
+                        spacing: 4px;
+                        Image { width: 20px; height: 20px; source: @image-url("../icons/64x64.png"); accessible-role: none; }
+                        Rectangle { width: 6px; }
+                        Tab {
+                            text: Say.t("Aktarım", "Transfer") + (root.active ? " " + root.facts.percent : "");
+                            fraction: root.active ? root.fraction : 0;
+                            filling: root.paused || root.asking ? Look.hold-fill : Look.good-fill;
+                            active: root.page == Page.queue;
+                            clicked => { root.open(Page.queue); }
+                        }
+                        Tab { text: Say.t("Geçmiş", "History"); active: root.page == Page.history; clicked => { root.open(Page.history); } }
+                        Tab { text: Say.t("Ayarlar", "Settings"); active: root.page == Page.settings; clicked => { root.open(Page.settings); } }
+                    }
                 }
                 Rectangle {
-                    x: Dir.x(parent.width - self.width - 16px, self.width, parent.width);
+                    x: Dir.x(parent.width - self.width - 10px, self.width, parent.width);
                     width: buttons.preferred-width;
                     buttons := Line {
-                        spacing: 6px;
-                        alignment: start;
-                        TitleButton { tip: Say.t("İstasyon Ayarları", "Station Settings"); outline: Icons.settings; clicked => { root.open(Page.settings); } }
-                        TitleButton { tip: root.about-text; outline: Icons.info; clicked => { root.open-about(); } }
-                        Rectangle { width: 9px; height: 16px; Rectangle { width: 1px; background: #1e293b; } }
+                        spacing: 2px;
+                        // How the files are treated, always in sight
+                        Text {
+                            text: (root.verify-mode == 2 ? Say.t("Doğrulama kapalı", "Verification off") : root.hash-method) + (root.direct-io ? ", Direct I/O" : "");
+                            color: root.verify-mode == 2 ? Look.hold : Look.faint;
+                            font-size: 12px;
+                        }
+                        Rectangle { width: 12px; }
+                        TitleButton { width: self.preferred-content; icon-size: 14px; text: Say.t("Küçük Pencere", "Small Window"); outline: Icons.shrink; clicked => { root.shrink(); } }
                         TitleButton { tip: Say.t("Simge Durumuna Küçült", "Minimize"); outline: Icons.minus; clicked => { root.minimize(); } }
-                        TitleButton { tip: Say.t("Ekranı Kapla / Geri Yükle", "Maximize / Restore"); outline: Icons.square; clicked => { root.toggle-maximize(); } }
-                        TitleButton { tip: root.close-text; outline: Icons.x; hover-color: #4c0519cc; hover-text-color: #fb7185; clicked => { root.close-app(); } }
+                        TitleButton { tip: Say.t("Ekranı Kapla / Geri Yükle", "Maximize / Restore"); outline: Icons.square; icon-size: 13px; clicked => { root.toggle-maximize(); } }
+                        TitleButton { tip: root.close-text; outline: Icons.x; hover-color: Look.bad; hover-text-color: Look.ground; clicked => { root.close-app(); } }
                     }
                 }
-                Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
             }
 
-            if root.waiting != "" || root.earlier-failures != "": Rectangle {
-                height: 29px;
-                background: #0d1424;
-                waiting := Label {
-                    x: Dir.x(16px, self.width, parent.width);
-                    width: min(self.preferred-width, parent.width - 32px - clear.width - 16px - failures.width);
-                    text: root.waiting;
-                    tip: root.waiting;
-                    color: #7dd3fc;
-                    font-size: 12px;
-                }
-                failures := Text {
-                    x: Dir.x(root.waiting == "" ? 16px : 24px + waiting.width, self.width, parent.width);
-                    text: root.earlier-failures;
-                    color: #fcd34d;
-                    font-size: 12px;
-                }
-                clear := Button {
-                    visible: root.waiting != "";
-                    enabled: root.waiting != "";
-                    x: Dir.x(parent.width - self.width - 10px, self.width, parent.width);
-                    height: 22px;
-                    inset: 7px;
-                    icon-size: 0px;
-                    radius: 6px;
-                    weight: 400;
-                    text: Say.t("Sırayı temizle", "Clear queue");
-                    color: transparent;
-                    hover-color: transparent;
-                    outline-color: transparent;
-                    text-color: #94a3b8;
-                    hover-text-color: #fb7185;
-                    clicked => { root.clear-waiting(); }
-                }
-                Rectangle { y: parent.height - 1px; height: 1px; background: #1e293b; }
-            }
-
-            body := Rectangle {
+            content := Rectangle {
                 vertical-stretch: 1;
-                sidebar := Rectangle {
-                    x: Dir.x(0px, self.width, parent.width);
-                    width: 224px;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 6px;
-                        Tab { text: Say.t("Transfer Kuyruğu", "Transfer Queue") + " (" + root.file-count + ")"; outline: Icons.layers; active: root.page == Page.queue; clicked => { root.open(Page.queue); } }
-                        Tab { text: Say.t("Hız Analitiği", "Speed Analytics"); outline: Icons.trend; active: root.page == Page.speed; clicked => { root.open(Page.speed); } }
-                        Tab { text: Say.t("Bütünlük Doğrulama", "Hash Verification"); outline: Icons.shield-check; active: root.page == Page.verify; clicked => { root.open(Page.verify); } }
-                        Tab { text: Say.t("İstasyon Ayarları", "Station Settings"); outline: Icons.sliders; active: root.page == Page.settings; clicked => { root.open(Page.settings); } }
-                        Tab { text: Say.t("Geçmiş & Günlükler", "History & Logs"); outline: Icons.clock; active: root.page == Page.history; clicked => { root.open(Page.history); } }
-                        Rectangle { vertical-stretch: 1; }
-                        Rectangle {
-                            height: 38px;
-                            Button {
-                                width: parent.width;
-                                height: 38px;
-                                text: Say.t("Kompakt Mod", "Compact Mode");
-                                outline: Icons.expand;
-                                color: #0f172a;
-                                hover-color: #1e293b;
-                                text-color: #cbd5e1;
-                                clicked => { root.shrink(); }
+                // Stays in existence: it keeps the place in a long list.
+                work := VerticalLayout {
+                    visible: root.page == Page.queue;
+                    padding: 14px;
+                    padding-top: 0px;
+                    spacing: 10px;
+                    transfer := TransferBox {
+                        facts: root.facts;
+                        active: root.active;
+                        has-run: root.has-run;
+                        paused: root.paused;
+                        calculating: root.calculating;
+                        state: root.asking ? BarState.paused : root.bar-state;
+                        fraction: root.fraction;
+                        version: root.speed-version;
+                        curve(width, height, closed, mirrored, version) => { root.speed-curve(width, height, closed, mirrored, version) }
+                        destination <=> root.destination;
+                        can-start: root.can-start;
+                        can-retry: root.can-retry;
+                        dropping: root.dropping;
+                        text-font: root.text-font;
+                        copy-text: root.copy-text;
+                        move-text: root.move-text;
+                        pause-text: root.labels.pause;
+                        resume-text: root.labels.resume;
+                        cancel-text: root.labels.cancel;
+                        destination-edited(text) => { root.destination-edited(text); }
+                        browse => { root.browse(); }
+                        begin(mode) => { root.begin(mode); }
+                        retry => { root.command(MenuCommand.retry); }
+                        pause-or-resume => { root.pause-or-resume(); }
+                        skip => { root.command(MenuCommand.skip); }
+                        cancel => { root.cancel(); }
+                        // Read when a transfer starts, so only shown before one
+                        Line {
+                            spacing: 16px;
+                            Setting { width: 172px; title: Say.t("Aynı adlı dosya varsa", "When a file exists"); ConflictSelect { current: root.conflict-policy; chosen(i) => { root.conflict-policy-chosen(i); } } }
+                            Setting { width: 190px; title: Say.t("Doğrulama", "Verification"); VerifySelect { current: root.verify-mode; chosen(i) => { root.verify-mode-chosen(i); } } }
+                            Setting { width: 182px; title: Say.t("Bitince", "When done"); FinishSelect { current: root.on-finish; chosen(i) => { root.on-finish-chosen(i); } } }
+                            Rectangle {
+                                width: 110px;
+                                height: 54px;
+                                CheckBox { x: Dir.x(4px, self.width, parent.width); y: 29px; width: 104px; label: "Direct I/O"; checked: root.direct-io; toggled => { root.direct-io-toggled(); } }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                    if root.asking: Rectangle {
+                        height: question.height;
+                        border-radius: 14px;
+                        border-width: 1px;
+                        border-color: Look.hold;
+                        background: Look.hold-panel;
+                        question := ConflictQuestion {
+                            width: parent.width;
+                            labels: root.labels;
+                            conflict: root.conflict;
+                            apply-to-all <=> root.apply-to-all;
+                            answer(action) => { root.answer(action); }
+                        }
+                    }
+                    if root.waiting != "" || root.earlier-failures != "": Rectangle {
+                        height: 38px;
+                        border-radius: 10px;
+                        background: Look.panel;
+                        Line {
+                            padding-left: 18px;
+                            padding-right: 6px;
+                            spacing: 16px;
+                            Label { horizontal-stretch: 1; min-width: 40px; text: root.waiting; tip: root.waiting; color: Look.text; font-size: 13px; }
+                            Text { text: root.earlier-failures; color: Look.bad; font-size: 13px; }
+                            if root.waiting != "": QuietButton {
+                                text: Say.t("Sırayı temizle", "Clear the queue");
+                                hover-text-color: Look.bad;
+                                clicked => { root.clear-waiting(); }
                             }
                         }
                     }
-                    Rectangle { x: Dir.x(parent.width - 1px, 1px, parent.width); width: 1px; background: #172136; }
+                    FileList {
+                        vertical-stretch: 1;
+                        title: root.list-title;
+                        rows: root.files;
+                        active: root.active;
+                        paused: root.paused || root.asking;
+                        any-selected: root.any-selected;
+                        all-selected: root.all-selected;
+                        dropping: root.dropping;
+                        add-files => { root.command(MenuCommand.add-files); }
+                        add-folder => { root.command(MenuCommand.add-folder); }
+                        remove => { root.command(MenuCommand.remove); }
+                        clear => { root.command(MenuCommand.clear); }
+                        toggle-all => { root.toggle-all(); }
+                        row-pressed(i, ctrl, shift) => { root.row-pressed(i, ctrl, shift); }
+                        row-opened(i) => { root.row-opened(i); }
+                        row-menu(i, at) => { root.row-menu(i, at); }
+                        row-ticked(i) => { root.row-ticked(i); }
+                        row-folded(i) => { root.row-folded(i); }
+                    }
                 }
-                Rectangle {
-                    x: Dir.x(224px, self.width, parent.width);
-                    width: parent.width - 224px;
-                    background: #080c16;
-                    VerticalLayout {
-                        content := Rectangle {
-                            vertical-stretch: 1;
-                            // Stays in existence: it keeps the place in a long list.
-                            queue-page := QueuePage {
-                                visible: root.page == Page.queue;
-                                texts: root.queue;
-                                rows: root.files;
-                                destination <=> root.destination;
-                                active: root.active;
-                                paused: root.paused;
-                                can-start: root.can-start;
-                                can-retry: root.can-retry;
-                                any-selected: root.any-selected;
-                                all-selected: root.all-selected;
-                                dropping: root.dropping;
-                                copy-text: root.copy-text;
-                                move-text: root.move-text;
-                                pause-text: root.labels.pause;
-                                resume-text: root.labels.resume;
-                                cancel-text: root.labels.cancel;
-                                drag => { root.drag(); }
-                                destination-edited(text) => { root.destination-edited(text); }
-                                browse => { root.browse(); }
-                                begin(mode) => { root.begin(mode); }
-                                pause-or-resume => { root.pause-or-resume(); }
-                                cancel => { root.cancel(); }
-                                add-files => { root.command(MenuCommand.add-files); }
-                                add-folder => { root.command(MenuCommand.add-folder); }
-                                remove => { root.command(MenuCommand.remove); }
-                                skip => { root.command(MenuCommand.skip); }
-                                retry => { root.command(MenuCommand.retry); }
-                                clear => { root.command(MenuCommand.clear); }
-                                toggle-all => { root.toggle-all(); }
-                                row-pressed(i, ctrl, shift) => { root.row-pressed(i, ctrl, shift); }
-                                row-opened(i) => { root.row-opened(i); }
-                                row-menu(i, at) => { root.row-menu(i, at); }
-                                row-ticked(i) => { root.row-ticked(i); }
-                                row-folded(i) => { root.row-folded(i); }
-                            }
-                            if root.page == Page.speed: SpeedPage {
-                                texts: root.speed;
-                                version: root.speed-version;
-                                curve(width, height, closed, version) => { root.speed-curve(width, height, closed, version) }
-                            }
-                            if root.page == Page.verify: VerifyPage {
-                                methods: root.hash-methods;
-                                method: root.hash-index;
-                                mode: root.verify-mode;
-                                method-chosen(i) => { root.hash-chosen(i); }
-                                mode-chosen(i) => { root.verify-mode-chosen(i); }
-                            }
-                            if root.page == Page.settings: SettingsPage {
-                                languages: root.languages;
-                                language: root.language;
-                                direct-io: root.direct-io;
-                                conflict-policy: root.conflict-policy;
-                                on-finish: root.on-finish;
-                                remember: root.remember;
-                                menu-registered: root.menu-registered;
-                                menu-busy: root.menu-busy;
-                                language-chosen(i) => { root.language-chosen(i); }
-                                direct-io-toggled => { root.direct-io-toggled(); }
-                                conflict-policy-chosen(i) => { root.conflict-policy-chosen(i); }
-                                on-finish-chosen(i) => { root.on-finish-chosen(i); }
-                                remember-toggled => { root.remember-toggled(); }
-                                register-menu => { root.register-menu(); }
-                                unregister-menu => { root.unregister-menu(); }
-                            }
-                            if root.page == Page.history: HistoryPage {
-                                sessions: root.sessions;
-                                session-count: root.session-count;
-                                loading: root.history-loading;
-                                has-session: root.has-session;
-                                session: root.session;
-                                files: root.session-files;
-                                filter: root.history-filter;
-                                confirming <=> root.history-confirming;
-                                search <=> root.history-search;
-                                file-search <=> root.history-file-search;
-                                search-edited(text) => { root.history-search-edited(text); }
-                                file-search-edited(text) => { root.history-file-search-edited(text); }
-                                choose(i) => { root.history-choose(i); }
-                                delete(i) => { root.history-delete(i); }
-                                delete-current => { root.history-delete-current(); }
-                                clear => { root.history-clear(); }
-                                run-again(failed) => { root.history-run-again(failed); }
-                                export(format) => { root.history-export(format); }
-                                open-destination => { root.history-open-destination(); }
-                                set-filter(i) => { root.history-set-filter(i); }
-                                show-file(i) => { root.history-show-file(i); }
-                                copy-hash(i) => { root.history-copy-hash(i); }
-                            }
-                        }
-                        footer := Rectangle {
-                            height: 65px;
-                            background: #070a12;
-                            Rectangle { y: 0px; height: 1px; background: #172136; }
-                            Rectangle {
-                                x: 16px;
-                                y: 17px;
-                                width: parent.width - 32px;
-                                height: 8px;
-                                border-radius: 4px;
-                                border-width: 1px;
-                                border-color: #1e293bcc;
-                                background: #111624;
-                                accessible-role: progress-indicator;
-                                accessible-label: Say.t("Aktarılan", "Transferred");
-                                accessible-value: round(root.footer.fraction * 100);
-                                accessible-value-minimum: 0;
-                                accessible-value-maximum: 100;
-                                Rectangle {
-                                    x: Dir.x(1px, self.width, parent.width);
-                                    y: 1px;
-                                    width: (parent.width - 2px) * clamp(root.footer.fraction, 0, 1);
-                                    height: 6px;
-                                    border-radius: min(3px, self.width / 2);
-                                    background: root.footer.state == BarState.paused ? #f59e0b
-                                        : root.footer.state == BarState.canceled ? #f43f5e
-                                        : @linear-gradient(90deg, #2563eb 0%, #22d3ee 50%, #34d399 100%);
-                                }
-                            }
-                            Rectangle {
-                                x: 16px;
-                                y: 33px;
-                                width: parent.width - 32px;
-                                height: 16px;
-                                // Numbers read from left to right in every language.
-                                HorizontalLayout {
-                                    x: Dir.x(0px, self.width, parent.width);
-                                    width: self.preferred-width;
-                                    spacing: 7px;
-                                    Text { text: Say.t("Aktarılan:", "Transferred:"); color: #94a3b8; font-size: 12px; font-family: Fonts.mono; }
-                                    Text { text: root.footer.transferred; color: white; font-size: 12px; font-weight: 600; font-family: Fonts.mono; }
-                                    Text { text: root.footer.total; color: #94a3b8; font-size: 12px; font-family: Fonts.mono; }
-                                    Text { text: " • "; color: #94a3b8; font-size: 12px; font-family: Fonts.mono; }
-                                    Text { text: Say.t("Kalan Süre:", "ETA:"); color: #94a3b8; font-size: 12px; font-family: Fonts.mono; }
-                                    Text { text: root.footer.remaining; color: white; font-size: 12px; font-weight: 600; font-family: root.footer.remaining-font; }
-                                    Text { text: root.footer.files; color: #94a3b8; font-size: 12px; font-family: Fonts.mono; }
-                                }
-                                Text {
-                                    x: Dir.x(parent.width - self.width, self.width, parent.width);
-                                    text: root.footer.percent;
-                                    color: #22d3ee;
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    font-family: Fonts.mono;
-                                }
-                            }
-                        }
-                    }
+                if root.page == Page.settings: SettingsPage {
+                    hash-methods: root.hash-methods;
+                    hash-method: root.hash-index;
+                    verify-mode: root.verify-mode;
+                    languages: root.languages;
+                    language: root.language;
+                    theme: root.theme;
+                    direct-io: root.direct-io;
+                    conflict-policy: root.conflict-policy;
+                    on-finish: root.on-finish;
+                    remember: root.remember;
+                    menu-registered: root.menu-registered;
+                    menu-busy: root.menu-busy;
+                    about-texts: root.about-texts;
+                    update-step: root.update-step;
+                    update-version: root.update-version;
+                    update-notes: root.update-notes;
+                    update-error: root.update-error;
+                    update-percent: root.update-percent;
+                    update-staged: root.update-staged;
+                    hash-chosen(i) => { root.hash-chosen(i); }
+                    verify-mode-chosen(i) => { root.verify-mode-chosen(i); }
+                    language-chosen(i) => { root.language-chosen(i); }
+                    theme-chosen(i) => { root.theme-chosen(i); }
+                    direct-io-toggled => { root.direct-io-toggled(); }
+                    conflict-policy-chosen(i) => { root.conflict-policy-chosen(i); }
+                    on-finish-chosen(i) => { root.on-finish-chosen(i); }
+                    remember-toggled => { root.remember-toggled(); }
+                    register-menu => { root.register-menu(); }
+                    unregister-menu => { root.unregister-menu(); }
+                    update-mail => { root.update-mail(); }
+                    update-check => { root.update-check(); }
+                    update-download => { root.update-download(); }
+                    update-install-staged => { root.update-install-staged(); }
+                }
+                if root.page == Page.history: HistoryPage {
+                    sessions: root.sessions;
+                    session-count: root.session-count;
+                    loading: root.history-loading;
+                    has-session: root.has-session;
+                    session: root.session;
+                    files: root.session-files;
+                    filter: root.history-filter;
+                    confirming <=> root.history-confirming;
+                    search <=> root.history-search;
+                    file-search <=> root.history-file-search;
+                    search-edited(text) => { root.history-search-edited(text); }
+                    file-search-edited(text) => { root.history-file-search-edited(text); }
+                    choose(i) => { root.history-choose(i); }
+                    delete(i) => { root.history-delete(i); }
+                    delete-current => { root.history-delete-current(); }
+                    clear => { root.history-clear(); }
+                    run-again(failed) => { root.history-run-again(failed); }
+                    export(format) => { root.history-export(format); }
+                    open-destination => { root.history-open-destination(); }
+                    set-filter(i) => { root.history-set-filter(i); }
+                    show-file(i) => { root.history-show-file(i); }
+                    copy-hash(i) => { root.history-copy-hash(i); }
                 }
             }
         }
@@ -568,45 +467,9 @@ export component DetailsWindow inherits Window {
             closed => { root.dialog = Dialog.none; }
         }
     }
-    if root.dialog == Dialog.about: Backdrop {
-        dismissed => { root.dialog = Dialog.none; }
-        About {
-            texts: root.about-texts;
-            step: root.update-step;
-            new-version: root.update-version;
-            notes: root.update-notes;
-            error: root.update-error;
-            percent: root.update-percent;
-            staged: root.update-staged;
-            mail => { root.update-mail(); }
-            check => { root.update-check(); }
-            download => { root.update-download(); }
-            install-staged => { root.update-install-staged(); }
-            closed => { root.dialog = Dialog.none; }
-        }
-    }
-    if root.asking: Backdrop {
-        Rectangle {
-            width: 580px;
-            height: 420px;
-            border-radius: 16px;
-            border-width: 1px;
-            border-color: #f59e0b59;
-            background: #0c101d;
-            TouchArea { }
-            ConflictQuestion {
-                labels: root.labels;
-                conflict: root.conflict;
-                apply-to-all <=> root.apply-to-all;
-                answer(action) => { root.answer(action); }
-                cancel => { root.cancel(); }
-            }
-        }
-    }
-
-    // The dark window would otherwise melt into dark backgrounds.
+    // The window would otherwise melt into backgrounds of its own colour.
     if root.own-outline: Rectangle {
         border-width: 1px;
-        border-color: #1e293b;
+        border-color: Look.edge;
     }
 }

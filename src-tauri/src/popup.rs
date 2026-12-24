@@ -20,10 +20,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
 };
 
+use crate::desk::last_part;
 use crate::log_engine;
 use crate::settings::{self, Choice, Settings};
 use crate::signals::{self, Signal, Takeover};
-use crate::texts::{self, font_for, mono_font, Strings};
+use crate::texts::{self, either, font_for, Strings};
 use crate::ui::ChoicePopup;
 
 /// Logical size of the window, as laid out in `ui/popup.slint`.
@@ -84,23 +85,31 @@ pub fn run(request: Request) {
 
 /// Everything on the window that stays as it is while it is open.
 fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &Settings, language: &str, strings: &Strings) {
-    let mono = mono_font();
+    let latin = "Segoe UI";
     let source = match request.sources.as_slice() {
         [first, rest @ ..] if !rest.is_empty() => format!("{first} (+{} {})", rest.len(), strings.selected_items),
         [first, ..] => first.clone(),
         [] => String::new(),
     };
-    let hint = format!("1-2 / Enter | Esc: {}", strings.cancel);
+    let name = last_part(request.sources.first().map_or("", String::as_str));
+    let heading = match request.sources.len() {
+        0 | 1 => format!("{}: {name}", if request.move_files { strings.move_files } else { strings.copy }),
+        count => format!("{}: {name} (+{})", if request.move_files { strings.move_files } else { strings.copy }, count - 1),
+    };
+    let hint = format!("1, 2, Enter. Esc: {}", strings.cancel);
+    popup.set_dark(settings.is_dark());
+    popup.set_text_font(font_for(strings.copy, language, "Segoe UI").into());
+    popup.set_heading_font(font_for(&heading, language, "Segoe UI").into());
+    popup.set_heading(heading.into());
+    popup.set_close_label(strings.close.into());
     popup.set_app_title(strings.app_title.into());
-    popup.set_mono_font(mono.into());
-    popup.set_source_font(font_for(&source, language, mono).into());
+    popup.set_source_font(font_for(&source, language, latin).into());
     popup.set_source(source.into());
-    popup.set_destination_font(font_for(&request.destination, language, mono).into());
+    popup.set_destination_font(font_for(&request.destination, language, latin).into());
     popup.set_destination(request.destination.as_str().into());
-    popup.set_cancel_hint_font(font_for(&hint, language, mono).into());
+    popup.set_cancel_hint_font(font_for(&hint, language, latin).into());
     popup.set_cancel_hint(hint.into());
     popup.set_version(env!("CARGO_PKG_VERSION").into());
-    popup.set_move_files(request.move_files);
     popup.set_rtl(language == "ar");
     popup.set_remember(settings.remember);
     popup.set_selected(if settings.preselected() == Choice::Explorer { 0 } else { 1 });
@@ -115,6 +124,16 @@ fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &Settings, langu
         }
         .into(),
     );
+}
+
+/// How this program would do it with the present settings.
+fn way_of_working(settings: &Settings, language: &str) -> String {
+    let transfer = settings.transfer.clone().unwrap_or_default();
+    let verified = match transfer.verified_by() {
+        Some(method) => format!("{} ({method})", either(language, "Kopyayı doğrular", "Verifies the copy")),
+        None => either(language, "Doğrulama kapalı", "Verification off").to_string(),
+    };
+    if transfer.direct_io { format!("{verified}, Direct I/O") } else { verified }
 }
 
 fn show(
@@ -137,12 +156,8 @@ fn show(
 
     // Says whether the job would start now or wait, and follows a transfer that ends meanwhile.
     let describe_deepnode = {
-        let (popup, mono) = (popup.as_weak(), mono_font());
-        let direct = format!(
-            "{} ({} & xxHash3)",
-            if request.move_files { strings.move_files } else { strings.copy },
-            strings.direct_io
-        );
+        let popup = popup.as_weak();
+        let direct = way_of_working(settings, language);
         let queued = if language == "tr" {
             "Sıraya eklenir, şu anki aktarım bitince başlar"
         } else {
@@ -151,7 +166,7 @@ fn show(
         move || {
             let text = if signals::is_raised(signals::TRANSFER_ACTIVE) { queued } else { direct.as_str() };
             if let Some(popup) = popup.upgrade() {
-                popup.set_deepnode_subtitle_font(font_for(text, language, mono).into());
+                popup.set_deepnode_subtitle_font(font_for(text, language, "Segoe UI").into());
                 popup.set_deepnode_subtitle(text.into());
             }
         }
@@ -247,9 +262,10 @@ pub fn handle_of(window: &slint::Window) -> Option<HWND> {
     handle.flatten()
 }
 
-/// Lets Windows 11 draw an outline (0xBBGGRR) along its rounded corners. False where it cannot.
-pub fn draw_outline(hwnd: HWND, color: u32) -> bool {
+/// Lets Windows 11 draw an outline along its rounded corners. False where it cannot.
+pub fn draw_outline(hwnd: HWND, dark: bool) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+    let color: u32 = if dark { 0x0053_4941 } else { 0x00ba_bfb3 }; // `Look.edge` as 0xBBGGRR
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color as *const u32 as *const _, 4) }.is_ok()
 }
 
@@ -257,7 +273,7 @@ pub fn draw_outline(hwnd: HWND, color: u32) -> bool {
 fn bring_to_front(popup: &ChoicePopup) {
     let Some(hwnd) = handle_of(popup.window()) else { return };
     let _ = unsafe { SetForegroundWindow(hwnd) };
-    popup.set_own_outline(!draw_outline(hwnd, 0x0040_4040));
+    popup.set_own_outline(!draw_outline(hwnd, popup.get_dark()));
 }
 
 fn store(change: impl FnOnce(&mut Settings)) {

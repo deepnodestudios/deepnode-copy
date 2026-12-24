@@ -1,249 +1,93 @@
-// The smaller pages of the detailed window: speed, verification and settings.
+// The settings. The first group is on the main screen as well, where a transfer is prepared.
 
-import { Button, CheckBox, Dir, Fonts, Icon } from "common.slint";
-import { Icons } from "icons.slint";
-import { Badge, Choice, Label, Line, Say, ScrollArea, Select } from "widgets.slint";
+import { Button, CheckBox, Dir } from "common.slint";
+import { Look } from "look.slint";
+import { AboutTexts, UpdateStep, Version } from "version.slint";
+import { Choice, Label, Line, Say, ScrollArea, Select, Setting } from "widgets.slint";
 
-component Card inherits Rectangle {
-    border-radius: 16px;
-    border-width: 1px;
-    border-color: #172136;
-    background: #0a0e1a;
+/// What happens with a file that exists already. Used by the main screen and the settings.
+export component ConflictSelect inherits Select {
+    label: Say.t("Aynı adlı dosya", "Existing files");
+    list-width: 200px;
+    choices: [
+        { text: Say.t("Bana sor", "Ask me"), font: "" },
+        { text: Say.t("Eskiyse değiştir", "Replace if older"), font: "" },
+        { text: Say.t("İkisini de tut", "Keep both"), font: "" },
+        { text: Say.t("Atla", "Skip"), font: "" },
+        { text: Say.t("Üzerine yaz", "Overwrite"), font: "" },
+    ];
 }
 
-component Heading inherits VerticalLayout {
+export component VerifySelect inherits Select {
+    label: Say.t("Doğrulama", "Verification");
+    list-width: 200px;
+    choices: [
+        { text: Say.t("Her dosyayı doğrula", "Every file"), font: "" },
+        { text: Say.t("Fark varsa doğrula", "Only when different"), font: "" },
+        { text: Say.t("Doğrulama", "Off"), font: "" },
+    ];
+}
+
+export component FinishSelect inherits Select {
+    label: Say.t("Bitince", "When done");
+    list-width: 200px;
+    choices: [
+        { text: Say.t("Hiçbir şey yapma", "Do nothing"), font: "" },
+        { text: Say.t("Uygulamayı kapat", "Close the app"), font: "" },
+        { text: Say.t("Bilgisayarı uyut", "Sleep"), font: "" },
+        { text: Say.t("Hazırda beklet", "Hibernate"), font: "" },
+        { text: Say.t("Bilgisayarı kapat", "Shut down"), font: "" },
+    ];
+}
+
+component Group inherits VerticalLayout {
     in property <string> title;
-    in property <string> subtitle;
-    spacing: 4px;
+    spacing: 14px;
     alignment: start;
     Label {
         text: root.title;
-        color: white;
-        font-size: 16px;
-        font-weight: 700;
+        color: Look.text;
+        font-size: 18px;
+        font-weight: 600;
     }
-    Label {
-        text: root.subtitle;
-        color: #94a3b8;
-        font-size: 12px;
+    @children
+}
+
+component Option inherits VerticalLayout {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> checked;
+    callback toggled;
+    spacing: 3px;
+    alignment: start;
+    CheckBox {
+        label: root.text;
+        description: root.hint;
+        checked: root.checked;
+        toggled => { root.toggled(); }
     }
-}
-
-component Caption inherits Label {
-    color: #e2e8f0;
-    font-size: 12px;
-    font-weight: 700;
-}
-
-component Hint inherits Text {
-    color: #94a3b8;
-    font-size: 11px;
-    wrap: word-wrap;
-    horizontal-alignment: Dir.rtl ? right : left;
-}
-
-export struct SpeedTexts {
-    speed: string,
-    peak: string,
-    average: string,
-    queue: string,
-    hash: string,
-    remaining: string,
-    remaining-font: string,
-}
-
-export component SpeedPage inherits Rectangle {
-    in property <SpeedTexts> texts;
-    /// Changes with every new value of the curve.
-    in property <int> version;
-    /// Outline of the curve for a width and height in pixels; closed below when it is to be filled.
-    pure callback curve(/* width */ float, /* height */ float, /* closed */ bool, /* version */ int) -> string;
-
-    VerticalLayout {
-        padding: 24px;
-        spacing: 24px;
-        alignment: start;
-        Rectangle {
-            height: 52px;
-            Heading {
-                x: Dir.x(0px, self.width, parent.width);
-                width: parent.width - 190px;
-                title: Say.t("Gerçek Zamanlı Bant Genişliği ve Telemetri", "Real-Time Throughput & Hardware Telemetry");
-                subtitle: Say.t("Win32 Overlapped & Direct I/O aktarım performans grafiği", "Win32 Overlapped & Direct I/O transfer telemetry curve");
-            }
-            Text {
-                x: Dir.x(parent.width - self.width, self.width, parent.width);
-                y: 0px;
-                text: root.texts.speed;
-                color: #22d3ee;
-                font-size: 24px;
-                font-weight: 800;
-                font-family: Fonts.mono;
-            }
-            Text {
-                x: Dir.x(parent.width - self.width, self.width, parent.width);
-                y: 34px;
-                text: root.texts.peak;
-                color: #94a3b8;
-                font-size: 12px;
-                font-family: Fonts.mono;
-            }
-        }
-        Card {
-            height: 86px;
-            chart := Rectangle {
-                x: 16px;
-                y: 16px;
-                width: parent.width - 32px;
-                height: 54px;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #172136;
-                background: #080c14;
-                clip: true;
-                for line in 2: Rectangle {
-                    y: 11px + line * 22px;
-                    height: 1px;
-                    background: #ffffff0d;
-                }
-                Path {
-                    viewbox-width: self.width / 1px;
-                    viewbox-height: self.height / 1px;
-                    commands: root.curve(self.width / 1px, self.height / 1px, true, root.version);
-                    fill: @linear-gradient(180deg, #38bdf859 0%, #2563eb00 100%);
-                    stroke-width: 0px;
-                }
-                // Half a line wider on every side: that much is kept free for the stroke.
-                Path {
-                    x: -1px;
-                    y: -1px;
-                    width: parent.width + 2px;
-                    height: parent.height + 2px;
-                    viewbox-width: parent.width / 1px;
-                    viewbox-height: parent.height / 1px;
-                    commands: root.curve(parent.width / 1px, parent.height / 1px, false, root.version);
-                    stroke: #38bdf8;
-                    stroke-width: 2px;
-                }
-                Text {
-                    x: parent.width - self.width - 8px;
-                    y: 5px;
-                    text: root.texts.speed;
-                    color: #38bdf8;
-                    font-size: 10px;
-                    font-weight: 700;
-                    font-family: Fonts.mono;
-                }
-            }
-        }
-        Line {
-            spacing: 16px;
-            for card in [
-                { title: Say.t("ORTALAMA HIZ", "AVERAGE SPEED"), value: root.texts.average, font: Fonts.mono, color: #ffffff },
-                { title: Say.t("DONANIM KUYRUĞU", "HARDWARE QUEUE"), value: root.texts.queue, font: Fonts.mono, color: #22d3ee },
-                { title: Say.t("SAĞLAMA YÖNTEMİ", "HASH ENGINE"), value: root.texts.hash, font: Fonts.mono, color: #34d399 },
-                { title: Say.t("KALAN SÜRE", "REMAINING TIME"), value: root.texts.remaining, font: root.texts.remaining-font, color: #fbbf24 },
-            ]: Card {
-                horizontal-stretch: 1;
-                preferred-width: 100px;
-                height: 92px;
-                Label {
-                    x: 16px;
-                    y: 17px;
-                    width: parent.width - 32px;
-                    text: card.title;
-                    color: #94a3b8;
-                    font-size: 11px;
-                    font-family: Fonts.mono;
-                }
-                Label {
-                    x: 16px;
-                    y: 42px;
-                    width: parent.width - 32px;
-                    text: card.value;
-                    tip: card.value;
-                    color: card.color;
-                    font-size: 17px;
-                    font-weight: 700;
-                    font-family: card.font;
-                }
-            }
-        }
-    }
-}
-
-export component VerifyPage inherits Rectangle {
-    in property <[Choice]> methods;
-    in property <int> method;
-    in property <int> mode;
-    callback method-chosen(int);
-    callback mode-chosen(int);
-
-    VerticalLayout {
-        padding: 24px;
-        spacing: 24px;
-        alignment: start;
-        Heading {
-            title: Say.t("Donanım Hızlandırmalı Bütünlük Doğrulama", "Hardware Accelerated Hash Verification");
-            subtitle: Say.t("AVX-512 / AVX2 yönergeleriyle saniyede 30 GB hızında kriptografik xxHash3, BLAKE3 ve SHA-256 doğrulama", "AVX-512 / AVX2 SIMD cryptographic integrity check powered by Rust");
-        }
-        Rectangle {
-            height: 214px;
-            Card {
-                x: Dir.x(0px, self.width, parent.width);
-                width: min(parent.width, 672px);
-                VerticalLayout {
-                    padding: 24px;
-                    Caption { text: Say.t("Doğrulama Motoru Algoritması", "Hash Algorithm"); }
-                    Rectangle { height: 5px; }
-                    Select {
-                        label: Say.t("Doğrulama Motoru Algoritması", "Hash Algorithm");
-                        choices: root.methods;
-                        current: root.method;
-                        chosen(i) => { root.method-chosen(i); }
-                    }
-                    Rectangle { height: 16px; }
-                    Caption { text: Say.t("Doğrulama Modu", "Verification Mode"); }
-                    Rectangle { height: 5px; }
-                    Select {
-                        label: Say.t("Doğrulama Modu", "Verification Mode");
-                        choices: [
-                            { text: Say.t("Her Zaman Doğrula (En Yüksek Güvenilirlik)", "Always Verify"), font: Fonts.mono },
-                            { text: Say.t("Farklılık Halinde Doğrula", "On Difference Only"), font: Fonts.mono },
-                            { text: Say.t("Doğrulama (Maksimum Ham Hız)", "Never Verify"), font: Fonts.mono },
-                        ];
-                        current: root.mode;
-                        chosen(i) => { root.mode-chosen(i); }
-                    }
-                    Rectangle { height: 18px; }
-                    Line {
-                        height: 18px;
-                        spacing: 6px;
-                        Icon {
-                            width: 16px;
-                            height: 16px;
-                            outline: Icons.done;
-                            stroke: explanation.color;
-                        }
-                        explanation := Label {
-                            horizontal-stretch: 1;
-                            text: root.mode == 0 ? Say.t("Her dosya kopyalandıktan sonra hash ile doğrulanır.", "Every copied file is verified by hash.")
-                                : root.mode == 1 ? Say.t("Doğrulama yalnızca kaynak/hedef farklı göründüğünde çalışır.", "Verification runs only when the source and target appear different.")
-                                : Say.t("Hash doğrulaması kapalı; yalnızca kopyalama bütünlüğü denetlenir.", "Hash verification is off; only copy integrity is checked.");
-                            color: root.mode == 2 ? #fbbf24 : #34d399;
-                            font-size: 12px;
-                            font-weight: 600;
-                        }
-                    }
-                }
-            }
+    Rectangle {
+        height: words.preferred-height;
+        words := Text {
+            x: Dir.x(27px, self.width, parent.width);
+            width: parent.width - 27px;
+            text: root.hint;
+            color: Look.faint;
+            font-size: 12px;
+            wrap: word-wrap;
+            horizontal-alignment: Dir.rtl ? right : left;
         }
     }
 }
 
 export component SettingsPage inherits Rectangle {
+    in property <[Choice]> hash-methods;
+    in property <int> hash-method;
+    in property <int> verify-mode;
     in property <[Choice]> languages;
     in property <int> language;
+    /// 0: like Windows, 1: dark, 2: light.
+    in property <int> theme;
     in property <bool> direct-io;
     in property <int> conflict-policy;
     in property <int> on-finish;
@@ -251,175 +95,162 @@ export component SettingsPage inherits Rectangle {
     in property <bool> menu-registered;
     /// The registration runs, which takes a few seconds.
     in property <bool> menu-busy;
+
+    in property <AboutTexts> about-texts;
+    in property <UpdateStep> update-step;
+    in property <string> update-version;
+    in property <string> update-notes;
+    in property <string> update-error;
+    in property <int> update-percent;
+    in property <string> update-staged;
+
+    callback hash-chosen(int);
+    callback verify-mode-chosen(int);
     callback language-chosen(int);
+    callback theme-chosen(int);
     callback direct-io-toggled;
     callback conflict-policy-chosen(int);
     callback on-finish-chosen(int);
     callback remember-toggled;
     callback register-menu;
     callback unregister-menu;
+    callback update-mail;
+    callback update-check;
+    callback update-download;
+    callback update-install-staged;
 
-    private property <length> wide: min(root.width - 48px, 768px);
-    private property <length> half: (root.wide - 16px) / 2;
+    private property <length> wide: min(root.width - 48px, 900px);
+    private property <length> half: (root.wide - 48px) / 2;
 
     ScrollArea {
-        content-height: 566px;
-        Rectangle {
+        content-height: max(first.preferred-height, second.preferred-height) + 36px;
+        first := VerticalLayout {
             x: Dir.x(24px, self.width, root.width);
-            y: 24px;
-            width: root.wide;
-            height: 518px;
-            Heading {
-                y: 0px;
-                title: Say.t("İstasyon ve Aktarım Ayarları", "Station & Engine Configuration");
-                subtitle: Say.t("Arayüz dili, tampon boyutu, Windows entegrasyonu ve çakışma politikaları", "Interface language, buffer size, Windows integration, and conflict policies");
-            }
-            Card {
-                x: Dir.x(0px, self.width, parent.width);
-                y: 66px;
-                width: root.half;
-                height: 116px;
-                Caption { x: 16px; y: 17px; width: parent.width - 32px; text: Say.t("Arayüz Dili (20 Dil Desteklenir)", "Interface Language (20 Languages)"); }
-                Select {
-                    x: 16px;
-                    y: 41px;
-                    width: parent.width - 32px;
-                    label: Say.t("Arayüz Dili", "Interface Language");
-                    choices: root.languages;
-                    current: root.language;
-                    chosen(i) => { root.language-chosen(i); }
+            y: 12px;
+            width: root.half;
+            height: self.preferred-height;
+            spacing: 28px;
+            alignment: start;
+            Group {
+                title: Say.t("Kopyalama", "Copying");
+                Setting {
+                    title: Say.t("Aynı adlı dosya varsa", "When a file exists already");
+                    ConflictSelect { current: root.conflict-policy; chosen(i) => { root.conflict-policy-chosen(i); } }
                 }
-            }
-            Card {
-                x: Dir.x(root.half + 16px, self.width, parent.width);
-                y: 66px;
-                width: root.half;
-                height: 116px;
-                Caption { x: 16px; y: 17px; width: parent.width - 32px; text: "Win32 Direct I/O"; }
-                Hint { x: 16px; y: 37px; width: parent.width - 32px; text: Say.t("Windows işletim sistemi önbelleğini atlayarak NVMe SSD hızını tam kullanır", "Bypass Windows cache for raw NVMe speeds"); }
-                CheckBox {
-                    x: 16px;
-                    y: 84px;
-                    width: parent.width - 32px;
-                    height: 18px;
-                    label: Say.t("Direct I/O Aktif", "Direct I/O Active");
+                Setting {
+                    title: Say.t("Aktarım bitince", "When a transfer is done");
+                    FinishSelect { current: root.on-finish; chosen(i) => { root.on-finish-chosen(i); } }
+                }
+                Option {
+                    text: "Direct I/O";
+                    hint: Say.t("Windows önbelleğini atlar. Hızlı SSD'lerde işe yarar.", "Goes past the cache of Windows. Helps with fast SSDs.");
                     checked: root.direct-io;
                     toggled => { root.direct-io-toggled(); }
                 }
             }
-            Card {
-                x: Dir.x(0px, self.width, parent.width);
-                y: 198px;
-                width: root.half;
-                height: 92px;
-                Caption { x: 16px; y: 17px; width: parent.width - 32px; text: Say.t("Varsayılan Çakışma Yönetimi", "Default Conflict Policy"); }
-                Select {
-                    x: 16px;
-                    y: 41px;
-                    width: parent.width - 32px;
-                    label: Say.t("Varsayılan Çakışma Yönetimi", "Default Conflict Policy");
-                    choices: [
-                        { text: Say.t("Kullanıcıya Sor (Diyalog)", "Ask User"), font: Fonts.mono },
-                        { text: Say.t("Yalnızca Eskileri Değiştir", "Overwrite Older"), font: Fonts.mono },
-                        { text: Say.t("Otomatik Yeniden Adlandır", "Auto-Rename"), font: Fonts.mono },
-                        { text: Say.t("Atla", "Skip"), font: Fonts.mono },
-                        { text: Say.t("Tümünün Üzerine Yaz", "Overwrite All"), font: Fonts.mono },
-                    ];
-                    current: root.conflict-policy;
-                    chosen(i) => { root.conflict-policy-chosen(i); }
+            Group {
+                title: Say.t("Doğrulama", "Verification");
+                Setting {
+                    title: Say.t("Ne zaman", "When");
+                    hint: root.verify-mode == 0 ? Say.t("Her dosya kopyalandıktan sonra kaynağıyla karşılaştırılır.", "Every copied file is compared with its source.")
+                        : root.verify-mode == 1 ? Say.t("Yalnız kaynak ve hedef farklı görünürse karşılaştırılır.", "Compared only when source and target look different.")
+                        : Say.t("Karşılaştırma yapılmaz. En hızlı seçenek.", "Nothing is compared. The fastest choice.");
+                    VerifySelect { current: root.verify-mode; chosen(i) => { root.verify-mode-chosen(i); } }
+                }
+                Setting {
+                    title: Say.t("Yöntem", "Method");
+                    Select {
+                        label: Say.t("Yöntem", "Method");
+                        choices: root.hash-methods;
+                        current: root.hash-method;
+                        chosen(i) => { root.hash-chosen(i); }
+                    }
                 }
             }
-            Card {
-                x: Dir.x(root.half + 16px, self.width, parent.width);
-                y: 198px;
-                width: root.half;
-                height: 92px;
-                Caption { x: 16px; y: 17px; width: parent.width - 32px; text: Say.t("Aktarım Bitince Yapılacak Eylem", "On Finish Action"); }
-                Select {
-                    x: 16px;
-                    y: 41px;
-                    width: parent.width - 32px;
-                    label: Say.t("Aktarım Bitince Yapılacak Eylem", "On Finish Action");
-                    choices: [
-                        { text: Say.t("Hiçbir Şey Yapma", "Do Nothing"), font: Fonts.mono },
-                        { text: Say.t("Uygulamayı Kapat", "Close App"), font: Fonts.mono },
-                        { text: Say.t("Bilgisayarı Uyut", "Sleep PC"), font: Fonts.mono },
-                        { text: Say.t("Bilgisayarı Hazırda Beklet", "Hibernate PC"), font: Fonts.mono },
-                        { text: Say.t("Bilgisayarı Kapat", "Shutdown PC"), font: Fonts.mono },
-                    ];
-                    current: root.on-finish;
-                    chosen(i) => { root.on-finish-chosen(i); }
+        }
+        second := VerticalLayout {
+            x: Dir.x(72px + root.half, self.width, root.width);
+            y: 12px;
+            width: root.half;
+            height: self.preferred-height;
+            spacing: 28px;
+            alignment: start;
+            Group {
+                title: Say.t("Görünüm", "Appearance");
+                Setting {
+                    title: Say.t("Dil", "Language");
+                    Select {
+                        label: Say.t("Dil", "Language");
+                        choices: root.languages;
+                        current: root.language;
+                        chosen(i) => { root.language-chosen(i); }
+                    }
+                }
+                Setting {
+                    title: Say.t("Renkler", "Colours");
+                    Select {
+                        label: Say.t("Renkler", "Colours");
+                        choices: [
+                            { text: Say.t("Windows gibi", "Like Windows"), font: "" },
+                            { text: Say.t("Koyu", "Dark"), font: "" },
+                            { text: Say.t("Açık", "Light"), font: "" },
+                        ];
+                        current: root.theme;
+                        chosen(i) => { root.theme-chosen(i); }
+                    }
                 }
             }
-            Card {
-                x: Dir.x(0px, self.width, parent.width);
-                y: 306px;
-                width: root.half;
-                height: 116px;
-                Caption { x: 16px; y: 17px; width: parent.width - 32px; text: Say.t("Seçim Penceresi", "Selection Popup"); }
-                Hint { x: 16px; y: 37px; width: parent.width - 32px; text: Say.t("Kopyala / taşı penceresi son seçilen işlemi varsayılan olarak seçili gösterir (TeraCopy davranışı).", "The copy / move popup preselects the last chosen action, like TeraCopy."); }
-                CheckBox {
-                    x: 16px;
-                    y: 84px;
-                    width: parent.width - 32px;
-                    height: 18px;
-                    label: Say.t("Son seçimi hatırla", "Remember last choice");
+            Group {
+                title: "Windows";
+                Setting {
+                    title: Say.t("Sağ tık menüsü", "Context menu");
+                    hint: root.menu-registered
+                        ? Say.t("Etkin. Dosya, klasör ve sürücülere sağ tıklayınca “DeepNode Copy ile Kopyala” ve “Taşı” görünür.", "Active. Files, folders and drives offer “Copy with DeepNode Copy” and “Move”.")
+                        : Say.t("Kapalı. Açınca dosya, klasör ve sürücülerin sağ tık menüsüne “Kopyala” ve “Taşı” eklenir.", "Off. Adds “Copy” and “Move” to the context menu of files, folders and drives.");
+                    Rectangle {
+                        height: 32px;
+                        Line {
+                            alignment: start;
+                            spacing: 8px;
+                            Button {
+                                enabled: !root.menu-busy;
+                                icon-size: 0px;
+                                text: root.menu-busy ? Say.t("Bekleyin…", "Please wait…")
+                                    : root.menu-registered ? Say.t("Yeniden kaydet", "Register again")
+                                    : Say.t("Menüyü ekle", "Add to the menu");
+                                clicked => { root.register-menu(); }
+                            }
+                            if root.menu-registered: Button {
+                                enabled: !root.menu-busy;
+                                icon-size: 0px;
+                                text: Say.t("Kaldır", "Remove");
+                                hover-text-color: Look.bad;
+                                clicked => { root.unregister-menu(); }
+                            }
+                        }
+                    }
+                }
+                Option {
+                    text: Say.t("Son seçimi hatırla", "Remember the last choice");
+                    hint: Say.t("Yapıştırınca açılan pencerede son seçtiğin işlem hazır gelir.", "The window that opens on paste offers what you chose last.");
                     checked: root.remember;
                     toggled => { root.remember-toggled(); }
                 }
             }
-            Card {
-                y: 438px;
-                height: 80px;
-                menu-title := Caption {
-                    x: Dir.x(16px, self.width, parent.width);
-                    y: 15px;
-                    text: Say.t("Windows Sağ Tık Menü Entegrasyonu", "Windows Context Menu Integration");
-                }
-                Badge {
-                    x: Dir.x(24px + menu-title.width, self.width, parent.width);
-                    y: 12px;
-                    dot: true;
-                    tone: root.menu-registered ? #34d399 : #94a3b8;
-                    text: root.menu-registered ? Say.t("Etkin", "Active") : Say.t("Kayıtlı Değil", "Not Registered");
-                }
-                Hint {
-                    x: Dir.x(16px, self.width, parent.width);
-                    y: 36px;
-                    width: parent.width - buttons.width - 48px;
-                    text: Say.t("Dosya, klasör ve sürücülere sağ tıklandığında 'DeepNode Copy ile Kopyala' ve 'DeepNode Copy ile Taşı' seçeneklerini ekler (Windows 10 ve 11).", "Adds 'Copy with DeepNode Copy' and 'Move with DeepNode Copy' when right-clicking files, folders, or drives in Windows Explorer (Windows 10 & 11).");
-                }
-                buttons := Rectangle {
-                    x: Dir.x(parent.width - self.width - 16px, self.width, parent.width);
-                    width: register.width + (root.menu-registered ? unregister.width + 8px : 0px);
-                    height: 30px;
-                    unregister := Button {
-                        x: Dir.x(0px, self.width, parent.width);
-                        visible: root.menu-registered;
-                        enabled: root.menu-registered && !root.menu-busy;
-                        icon-size: 0px;
-                        inset: 14px;
-                        text: Say.t("Menüyü Kaldır", "Remove Menu");
-                        color: #2a0d1c;
-                        hover-color: #4c0f26;
-                        outline-color: #9f123980;
-                        text-color: #fb7185;
-                        clicked => { root.unregister-menu(); }
-                    }
-                    register := Button {
-                        x: Dir.x(parent.width - self.width, self.width, parent.width);
-                        enabled: !root.menu-busy;
-                        icon-size: 0px;
-                        inset: 14px;
-                        text: root.menu-busy ? Say.t("Bekleyin…", "Please wait…")
-                            : root.menu-registered ? Say.t("Yeniden Kaydet / Güncelle", "Re-register / Update")
-                            : Say.t("Menüyü Kaydet", "Register Menu");
-                        color: #2563eb;
-                        hover-color: #3b82f6;
-                        outline-color: transparent;
-                        text-color: white;
-                        clicked => { root.register-menu(); }
-                    }
+            Group {
+                title: root.about-texts.title;
+                Version {
+                    texts: root.about-texts;
+                    step: root.update-step;
+                    new-version: root.update-version;
+                    notes: root.update-notes;
+                    error: root.update-error;
+                    percent: root.update-percent;
+                    staged: root.update-staged;
+                    mail => { root.update-mail(); }
+                    check => { root.update-check(); }
+                    download => { root.update-download(); }
+                    install-staged => { root.update-install-staged(); }
                 }
             }
         }

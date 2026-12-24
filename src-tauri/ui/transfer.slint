@@ -1,0 +1,329 @@
+// The heart of the large window: a box that fills with the progress of the transfer. Its upper edge
+// is the speed at every point of the way. Without a transfer it holds the target and the start.
+
+import { Button, Dir, StartButton, StrongButton } from "common.slint";
+import { Icons } from "icons.slint";
+import { Look } from "look.slint";
+import { Fill, Label, Line, Say, TextField } from "widgets.slint";
+
+export enum BarState { normal, paused, canceled, failed }
+
+export struct TransferFacts {
+    headline: string,
+    headline-font: string,
+    route: string,
+    route-font: string,
+    percent: string,
+    speed: string,
+    average: string,
+    peak: string,
+    remaining: string,
+    remaining-font: string,
+    transferred: string,
+    files: string,
+    /// How the files are read: through the cache of Windows or past it.
+    reading: string,
+}
+
+component Fact inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> font;
+    height: 36px;
+    Label {
+        y: 0px;
+        width: root.width - 10px;
+        x: Dir.x(0px, self.width, root.width);
+        text: root.title;
+        color: Look.soft;
+        font-size: 12px;
+    }
+    Label {
+        y: 17px;
+        width: root.width - 10px;
+        x: Dir.x(0px, self.width, root.width);
+        text: root.text;
+        tip: root.text;
+        font-family: root.font;
+        color: Look.text;
+        font-size: 13px;
+        font-weight: 600;
+    }
+}
+
+export component TransferBox inherits Rectangle {
+    in property <TransferFacts> facts;
+    /// A transfer runs, or has run with the files on the list.
+    in property <bool> active;
+    in property <bool> has-run;
+    in property <bool> paused;
+    /// The files are still being looked up: there is no share yet that could be shown.
+    in property <bool> calculating;
+    in property <BarState> state;
+    in property <float> fraction;
+    /// Changes with every new value of the curve.
+    in property <int> version;
+    pure callback curve(/* width */ float, /* height */ float, /* closed */ bool, /* mirrored */ bool, /* version */ int) -> string;
+
+    in-out property <string> destination;
+    in property <bool> can-start;
+    in property <bool> can-retry;
+    in property <bool> dropping;
+    in property <string> text-font;
+    in property <string> copy-text;
+    in property <string> move-text;
+    in property <string> pause-text;
+    in property <string> resume-text;
+    in property <string> cancel-text;
+    /// Where a folder can be dropped to become the target.
+    out property <Point> target-position: target.absolute-position;
+    out property <length> target-width: target.width;
+    out property <length> target-height: target.height;
+
+    callback destination-edited(string);
+    callback browse;
+    callback begin(string);
+    callback retry;
+    callback pause-or-resume;
+    callback skip;
+    callback cancel;
+
+    private property <color> tone: root.state == BarState.normal ? Look.good : root.state == BarState.paused ? Look.hold : Look.bad;
+    private property <length> small-curve: !root.active && root.has-run ? 280px : 0px;
+    private property <color> filling: root.state == BarState.normal ? Look.good-fill : root.state == BarState.paused ? Look.hold-fill : Look.bad-fill;
+
+    /// Lower while it only follows: without the target and what is below it.
+    height: root.active ? 172px : 190px;
+    border-radius: 14px;
+    background: Look.panel;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-label: Say.t("Aktarılan", "Transferred");
+    accessible-value: round(root.fraction * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+
+    Fill {
+        fraction: root.active || root.has-run ? root.fraction : 0;
+        tint: root.filling;
+        radius: 14px;
+    }
+    if root.active: Path {
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: root.curve(self.width / 1px, self.height / 1px, true, Dir.rtl, root.version);
+        fill: root.filling;
+        stroke-width: 0px;
+    }
+    if root.active: Path {
+        x: -1px;
+        y: -1px;
+        width: root.width + 2px;
+        height: root.height + 2px;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        commands: root.curve(root.width / 1px, root.height / 1px, false, Dir.rtl, root.version);
+        stroke: root.tone.with-alpha(0.55);
+        stroke-width: 2px;
+    }
+    // Afterwards the controls need the room, and it goes on in small beside the result.
+    if !root.active && root.has-run: Rectangle {
+        x: Dir.x(root.width - percent.width - root.small-curve - 20px, self.width, root.width);
+        y: 12px;
+        width: root.small-curve - 24px;
+        height: 48px;
+        clip: true;
+        for closed in [true, false]: Path {
+            // The curve uses the lower 60 % of its height.
+            y: parent.height - self.height;
+            width: parent.width;
+            height: 80px;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            commands: root.curve(self.width / 1px, self.height / 1px, closed, Dir.rtl, root.version);
+            fill: closed ? root.filling : transparent;
+            stroke: closed ? transparent : root.tone;
+            stroke-width: closed ? 0px : 1.5px;
+        }
+    }
+    // A light that wanders from side to side, as on the taskbar.
+    if root.calculating: Rectangle {
+        width: root.width * 0.3;
+        x: Dir.x(-self.width + (root.width + self.width) * mod(animation-tick() / 1800ms, 1), self.width, root.width);
+        background: @linear-gradient(90deg, Look.good.with-alpha(0) 0%, Look.good.with-alpha(0.32) 50%, Look.good.with-alpha(0) 100%);
+    }
+
+    headline := Label {
+        x: Dir.x(20px, self.width, root.width);
+        y: 15px;
+        width: root.width - percent.width - root.small-curve - 56px;
+        text: root.facts.headline;
+        tip: root.facts.headline;
+        font-family: root.facts.headline-font;
+        color: Look.text;
+        font-size: 21px;
+        font-weight: 600;
+    }
+    Label {
+        x: Dir.x(20px, self.width, root.width);
+        y: 45px;
+        width: root.width - percent.width - root.small-curve - 56px;
+        text: root.facts.route;
+        tip: root.facts.route;
+        font-family: root.facts.route-font;
+        color: Look.soft;
+        font-size: 13px;
+    }
+    percent := Text {
+        x: Dir.x(root.width - self.width - 20px, self.width, root.width);
+        y: 8px;
+        width: self.preferred-width;
+        text: root.facts.percent;
+        color: Look.text;
+        font-size: 44px;
+        font-weight: 600;
+        letter-spacing: -1px;
+    }
+
+    // Follows the transfer
+    if root.active: Rectangle {
+        private property <length> column: min(132px, (root.width - buttons.width - 64px) / 4);
+        for fact[i] in [
+            { title: Say.t("Hız", "Speed"), text: root.facts.speed, font: root.text-font },
+            { title: Say.t("Ortalama", "Average"), text: root.facts.average, font: root.text-font },
+            { title: Say.t("En yüksek", "Peak"), text: root.facts.peak, font: root.text-font },
+            { title: Say.t("Kalan süre", "Time left"), text: root.facts.remaining, font: root.facts.remaining-font },
+            { title: Say.t("Aktarılan", "Transferred"), text: root.facts.transferred, font: root.text-font },
+            { title: Say.t("Dosya", "Files"), text: root.facts.files, font: root.text-font },
+            { title: Say.t("Okuma yolu", "Reading"), text: root.facts.reading, font: root.text-font },
+        ]: Fact {
+            // The bytes need the room of two columns.
+            private property <int> place: i > 4 ? i + 1 : i;
+            x: Dir.x(20px + mod(self.place, 4) * parent.column, self.width, root.width);
+            y: 76px + floor(self.place / 4) * 44px;
+            width: parent.column * (i == 4 ? 2 : 1);
+            title: fact.title;
+            text: fact.text;
+            font: fact.font;
+        }
+        buttons := Rectangle {
+            x: Dir.x(root.width - self.width - 16px, self.width, root.width);
+            y: root.height - 50px;
+            width: row.preferred-width;
+            height: 34px;
+            row := Line {
+                spacing: 8px;
+                StrongButton {
+                    height: 34px;
+                    text: root.paused ? root.resume-text : root.pause-text;
+                    outline: root.paused ? Icons.play : Icons.pause;
+                    filled-icon: true;
+                    clicked => { root.pause-or-resume(); }
+                }
+                Button {
+                    height: 34px;
+                    text: Say.t("Atla", "Skip");
+                    tip: Say.t("Seçili dosyaları, yoksa kopyalanan dosyayı atla", "Skip the selected files, or else the current one");
+                    outline: Icons.skip;
+                    clicked => { root.skip(); }
+                }
+                Button {
+                    height: 34px;
+                    text: root.cancel-text;
+                    outline: Icons.x;
+                    hover-text-color: Look.bad;
+                    clicked => { root.cancel(); }
+                }
+            }
+        }
+    }
+
+    // Prepares one
+    target := Rectangle {
+        visible: !root.active;
+        x: Dir.x(16px, self.width, root.width);
+        y: 74px;
+        width: root.width - 32px - starts.width - 12px;
+        height: 38px;
+        border-radius: 9px;
+        border-width: root.dropping || field.active ? 2px : 1px;
+        border-color: root.dropping ? Look.start : field.active ? Look.focus : Look.edge;
+        background: Look.field;
+        Line {
+            padding-left: Dir.rtl ? 5px : 13px;
+            padding-right: Dir.rtl ? 13px : 5px;
+            spacing: 10px;
+            Text {
+                text: Say.t("Nereye", "To");
+                color: Look.faint;
+                font-size: 13px;
+            }
+            field := TextField {
+                height: 28px;
+                horizontal-stretch: 1;
+                enabled: !root.active;
+                text <=> root.destination;
+                label: Say.t("Hedef", "Target");
+                placeholder: Say.t("Hedef klasör, örneğin D:\\Yedekler", "Target folder, such as D:\\Backup");
+                font: root.text-font;
+                edited(text) => { root.destination-edited(text); }
+            }
+            Button {
+                height: 28px;
+                inset: 12px;
+                icon-size: 0px;
+                radius: 6px;
+                enabled: !root.active;
+                text: Say.t("Gözat", "Browse");
+                clicked => { root.browse(); }
+            }
+        }
+    }
+    starts := Rectangle {
+        visible: !root.active;
+        x: Dir.x(root.width - self.width - 16px, self.width, root.width);
+        y: 74px;
+        width: choices.preferred-width;
+        height: 38px;
+        choices := Line {
+            spacing: 8px;
+            if root.can-retry && !root.active: StrongButton {
+                height: 38px;
+                text: Say.t("Tekrar Dene", "Retry");
+                tip: Say.t("Hatalı ve atlanan dosyaları yeniden dene", "Retry failed and skipped files");
+                outline: Icons.rerun;
+                clicked => { root.retry(); }
+            }
+            StartButton {
+                height: 38px;
+                enabled: root.can-start;
+                text: root.copy-text;
+                clicked => { root.begin("copy"); }
+            }
+            Button {
+                height: 38px;
+                inset: 18px;
+                icon-size: 0px;
+                weight: 600;
+                enabled: root.can-start;
+                text: root.move-text;
+                clicked => { root.begin("move"); }
+            }
+        }
+    }
+    // How the next one works
+    Rectangle {
+        visible: !root.active;
+        x: 16px;
+        y: 124px;
+        width: root.width - 32px;
+        height: 54px;
+        @children
+    }
+    // The outline, also around the filled part.
+    Rectangle {
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: root.active || root.has-run ? root.tone.with-alpha(0.55) : Look.line;
+    }
+}

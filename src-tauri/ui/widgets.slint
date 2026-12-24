@@ -1,14 +1,19 @@
 // Building blocks of the detailed window: rows that mirror for right-to-left languages, scrolling,
 // text fields and selection lists.
 
-import { Dir, Fonts, Icon, Tip } from "common.slint";
+import { Dir, Icon, Tip } from "common.slint";
 import { Icons } from "icons.slint";
+import { Look } from "look.slint";
 
 /// For texts that exist in two languages only.
 export global Say {
     in property <bool> turkish: true;
     pure public function t(turkish: string, english: string) -> string {
         root.turkish ? turkish : english
+    }
+    /// A share from 0 to 1.
+    pure public function percent(share: float) -> string {
+        root.turkish ? "%" + floor(share * 100) : floor(share * 100) + "%"
     }
 }
 
@@ -36,8 +41,8 @@ export component Tick inherits TouchArea {
     in property <bool> partly;
     in property <string> label;
 
-    width: 13px;
-    height: 13px;
+    width: 16px;
+    height: 16px;
     mouse-cursor: pointer;
     accessible-role: checkbox;
     accessible-label: root.label;
@@ -46,16 +51,16 @@ export component Tick inherits TouchArea {
     accessible-action-default => { root.clicked(); }
 
     Rectangle {
-        border-radius: 3px;
+        border-radius: 4px;
         border-width: 1px;
-        border-color: root.checked || root.partly ? #3b82f6 : root.has-hover ? #94a3b8 : #64748b;
-        background: root.checked || root.partly ? #2563eb : #1b2130;
+        border-color: root.checked || root.partly ? Look.start : root.has-hover ? Look.soft : Look.edge;
+        background: root.checked || root.partly ? Look.start : Look.field;
     }
     if root.checked || root.partly: Icon {
-        width: 11px;
-        height: 11px;
+        width: 12px;
+        height: 12px;
         outline: root.checked ? Icons.check : Icons.minus;
-        stroke: white;
+        stroke: Look.on-start;
     }
 }
 
@@ -95,7 +100,7 @@ component ScrollBar inherits TouchArea {
         width: 6px;
         height: root.thumb;
         border-radius: 3px;
-        background: root.has-hover || root.pressed ? #ffffff40 : #ffffff26;
+        background: Look.faint.with-alpha(root.has-hover || root.pressed ? 0.7 : 0.4);
     }
 }
 
@@ -139,20 +144,20 @@ component MenuLine inherits TouchArea {
     accessible-action-default => { root.clicked(); }
     Rectangle {
         border-radius: 6px;
-        background: root.has-hover ? #1e293b : transparent;
+        background: root.has-hover ? Look.hover : transparent;
     }
     Icon {
         x: Dir.x(10px, self.width, root.width);
         width: 13px;
         height: 13px;
         outline: root.outline;
-        stroke: #94a3b8;
+        stroke: Look.soft;
     }
     Text {
         x: Dir.x(32px, self.width, root.width);
         text: root.text;
-        color: #e2e8f0;
-        font-size: 12px;
+        color: Look.text;
+        font-size: 13px;
     }
 }
 
@@ -162,6 +167,7 @@ export component TextField inherits Rectangle {
     in property <string> label;
     in property <string> placeholder;
     in property <string> font;
+    in property <bool> enabled: true;
     out property <bool> active <=> input.has-focus;
     callback edited(string);
     callback accepted;
@@ -194,8 +200,8 @@ export component TextField inherits Rectangle {
         width: root.width;
         visible: input.text == "" && input.preedit-text == "";
         text: root.placeholder;
-        color: #64748b;
-        font-size: 12px;
+        color: Look.faint;
+        font-size: 13px;
         font-family: root.font;
         overflow: elide;
         horizontal-alignment: Dir.rtl ? right : left;
@@ -215,13 +221,14 @@ export component TextField inherits Rectangle {
         x: 0px;
         width: max(root.width, self.preferred-width + 2px);
         height: root.height;
+        enabled: root.enabled;
         accessible-role: none;
         vertical-alignment: center;
         horizontal-alignment: Dir.rtl ? right : left;
-        color: #e2e8f0;
-        selection-background-color: #2563eb;
-        selection-foreground-color: white;
-        font-size: 12px;
+        color: Look.text;
+        selection-background-color: Look.start;
+        selection-foreground-color: Look.on-start;
+        font-size: 13px;
         font-family: root.font;
         edited => { root.edited(self.text); }
         accepted => { root.accepted(); }
@@ -238,8 +245,8 @@ export component TextField inherits Rectangle {
         Rectangle {
             border-radius: 10px;
             border-width: 1px;
-            border-color: #1e293b;
-            background: #0c1220;
+            border-color: Look.edge;
+            background: Look.panel;
             VerticalLayout {
                 padding: 5px;
                 MenuLine { text: Say.t("Kes", "Cut"); outline: Icons.cut; clicked => { input.cut(); root.edited(input.text); } }
@@ -257,9 +264,11 @@ export component Select inherits FocusScope {
     in property <string> label;
     in property <[Choice]> choices;
     in property <int> current;
+    /// Where the list has to be wider than the closed control.
+    in property <length> list-width;
     callback chosen(int);
 
-    height: 34px;
+    height: 32px;
     focus-on-click: false;
     accessible-role: combobox;
     accessible-label: root.label;
@@ -295,25 +304,25 @@ export component Select inherits FocusScope {
     }
 
     Rectangle {
-        border-radius: 12px;
-        border-width: 1px;
-        border-color: root.has-focus ? #a5b4fc : touch.has-hover ? #475569 : #334155;
-        background: #121827;
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? Look.focus : touch.has-hover ? Look.faint : Look.edge;
+        background: Look.field;
     }
     Label {
-        x: Dir.x(13px, self.width, root.width);
-        width: root.width - 48px;
+        x: Dir.x(11px, self.width, root.width);
+        width: root.width - 38px;
         text: root.choices[root.current].text;
         font-family: root.choices[root.current].font;
-        color: white;
-        font-size: 12px;
+        color: Look.text;
+        font-size: 13px;
     }
     Icon {
-        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        x: Dir.x(root.width - self.width - 10px, self.width, root.width);
         width: 14px;
         height: 14px;
         outline: Icons.down;
-        stroke: #e2e8f0;
+        stroke: Look.soft;
     }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -322,28 +331,28 @@ export component Select inherits FocusScope {
     list := PopupWindow {
         x: 0px;
         y: root.height + 4px;
-        width: root.width;
-        height: min(root.choices.length * 28px + 10px, 262px);
+        width: max(root.width, root.list-width);
+        height: min(root.choices.length * 30px + 10px, 280px);
         Rectangle {
-            border-radius: 12px;
+            border-radius: 10px;
             border-width: 1px;
-            border-color: #334155;
-            background: #0b0f19;
+            border-color: Look.edge;
+            background: Look.panel;
             drop-shadow-blur: 12px;
-            drop-shadow-color: #00000080;
+            drop-shadow-color: Look.shade;
             ScrollArea {
                 x: 1px;
                 y: 5px;
                 width: parent.width - 2px;
                 height: parent.height - 10px;
-                content-height: root.choices.length * 28px;
+                content-height: root.choices.length * 30px;
                 // The current one is in sight.
-                content-y: -clamp(root.current * 28px - self.height / 2, 0px, max(0px, root.choices.length * 28px - self.height));
+                content-y: -clamp(root.current * 30px - self.height / 2, 0px, max(0px, root.choices.length * 30px - self.height));
                 for choice[i] in root.choices: option := TouchArea {
                     x: 4px;
-                    y: i * 28px;
+                    y: i * 30px;
                     width: parent.width - 8px;
-                    height: 28px;
+                    height: 30px;
                     mouse-cursor: pointer;
                     accessible-role: list-item;
                     accessible-label: choice.text;
@@ -356,16 +365,17 @@ export component Select inherits FocusScope {
                         list.close();
                     }
                     Rectangle {
-                        border-radius: 8px;
-                        background: i == root.current ? #2563eb : option.has-hover ? #1e293b : transparent;
+                        border-radius: 7px;
+                        background: option.has-hover ? Look.hover : i == root.current ? Look.raised : transparent;
                     }
                     Label {
                         x: Dir.x(9px, self.width, parent.width);
                         width: parent.width - 18px;
                         text: choice.text;
                         font-family: choice.font;
-                        color: i == root.current ? white : #cbd5e1;
-                        font-size: 12px;
+                        color: Look.text;
+                        font-size: 13px;
+                        font-weight: i == root.current ? 600 : 400;
                     }
                 }
             }
@@ -373,42 +383,43 @@ export component Select inherits FocusScope {
     }
 }
 
-/// Coloured pill, such as "Tamamlandı".
-export component Badge inherits Rectangle {
-    in property <string> text;
-    in property <string> outline;
-    in property <color> tone;
-    in property <bool> dot;
-    in property <string> font;
-    in property <length> text-size: 10px;
+/// A heading with a control below it.
+export component Setting inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    spacing: 6px;
+    alignment: start;
+    Label {
+        text: root.title;
+        color: Look.soft;
+        font-size: 12px;
+    }
+    @children
+    if root.hint != "": Text {
+        text: root.hint;
+        color: Look.faint;
+        font-size: 12px;
+        wrap: word-wrap;
+        horizontal-alignment: Dir.rtl ? right : left;
+    }
+}
 
-    height: 20px;
-    width: words.preferred-width + (root.dot || root.outline != "" ? 32px : 16px);
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: root.tone.with-alpha(0.35);
-    background: root.tone.with-alpha(0.13);
-    if root.dot: Rectangle {
-        x: Dir.x(9px, self.width, root.width);
-        width: 6px;
-        height: 6px;
-        border-radius: 3px;
-        background: root.tone;
-    }
-    if root.outline != "": Icon {
-        x: Dir.x(8px, self.width, root.width);
-        width: 12px;
-        height: 12px;
-        outline: root.outline;
-        stroke: root.tone;
-    }
-    words := Text {
-        x: Dir.x(root.dot || root.outline != "" ? 23px : 8px, self.width, root.width);
-        text: root.text;
-        color: root.tone;
-        font-size: root.text-size;
-        font-weight: 700;
-        font-family: root.font;
+/// The part of a surface that is done, from the side where reading starts.
+export component Fill inherits Rectangle {
+    in property <float> fraction;
+    in property <color> tint;
+    in property <length> radius;
+    Rectangle {
+        // Straight in front, until it reaches the round corners at the end.
+        private property <length> behind: min(root.radius, self.width);
+        private property <length> front: clamp(root.radius - (root.width - self.width), 0px, self.width);
+        x: Dir.x(0px, self.width, root.width);
+        width: root.width * clamp(root.fraction, 0, 1);
+        border-top-left-radius: Dir.rtl ? self.front : self.behind;
+        border-bottom-left-radius: Dir.rtl ? self.front : self.behind;
+        border-top-right-radius: Dir.rtl ? self.behind : self.front;
+        border-bottom-right-radius: Dir.rtl ? self.behind : self.front;
+        background: root.tint;
     }
 }
 
@@ -423,7 +434,7 @@ export component Backdrop inherits FocusScope {
         }
         reject
     }
-    Rectangle { background: #000000b8; }
+    Rectangle { background: Look.shade; }
     TouchArea {
         clicked => { root.dismissed(); }
         scroll-event => { accept }

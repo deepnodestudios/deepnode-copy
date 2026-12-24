@@ -1,5 +1,7 @@
 // Building blocks of the native windows. Icon outlines: lucide (ISC licence).
 
+import { Look } from "look.slint";
+
 export global Dir {
     in property <bool> rtl;
     pure public function x(x: length, width: length, parent-width: length) -> length {
@@ -44,31 +46,30 @@ export component CheckBox inherits FocusScope {
         reject
     }
 
+    height: 18px;
     Rectangle {
         x: Dir.x(0px, self.width, root.width);
-        y: 1px;
-        width: 14px;
-        height: 14px;
-        border-radius: 3px;
-        border-width: 1px;
-        border-color: root.has-focus ? #a5b4fc : #737373;
-        background: root.checked ? #4f46e5 : #171717;
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? Look.focus : root.checked ? Look.start : Look.edge;
+        background: root.checked ? Look.start : Look.field;
         if root.checked: Icon {
-            width: 12px;
-            height: 12px;
+            width: 14px;
+            height: 14px;
             outline: "M20 6 9 17l-5-5";
-            stroke: white;
+            stroke: Look.on-start;
         }
     }
     Text {
-        x: Dir.x(22px, self.width, root.width);
-        y: 0px;
-        width: root.width - 22px;
+        x: Dir.x(27px, self.width, root.width);
+        width: root.width - 27px;
         text: root.label;
-        color: #f5f5f5;
-        font-size: 12px;
-        font-weight: 600;
+        color: Look.text;
+        font-size: 13px;
         horizontal-alignment: Dir.rtl ? right : left;
+        overflow: elide;
     }
     TouchArea {
         mouse-cursor: pointer;
@@ -93,14 +94,14 @@ export component Tip inherits Rectangle {
     height: label.preferred-height + 10px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: #334155;
-    background: #0f172a;
+    border-color: Look.edge;
+    background: Look.raised;
     label := Text {
         width: min(self.preferred-width, 440px);
         text: root.text;
         font-family: root.font;
-        color: #e2e8f0;
-        font-size: 11px;
+        color: Look.text;
+        font-size: 12px;
         wrap: char-wrap;
     }
 }
@@ -114,21 +115,24 @@ export component Button inherits FocusScope {
     in property <bool> filled-icon;
     in property <length> icon-size: 14px;
     in property <length> inset: 14px;
-    in property <length> radius: 12px;
-    in property <int> weight: 600;
-    in property <brush> color: #121827;
-    in property <brush> hover-color: #1a233a;
-    in property <brush> text-color: #e2e8f0;
+    in property <length> radius: 8px;
+    in property <int> weight: 400;
+    in property <brush> color: Look.raised;
+    in property <brush> hover-color: Look.hover;
+    in property <brush> text-color: Look.text;
     in property <brush> hover-text-color: root.text-color;
-    in property <color> outline-color: #1e293b;
+    in property <color> outline-color: transparent;
     callback clicked;
 
     private property <bool> hover: touch.has-hover && root.enabled;
     private property <length> before-text: root.icon-size == 0px ? 0px : root.icon-size + 6px;
     private property <length> content: root.text == "" ? root.icon-size : root.before-text + label.preferred-width;
 
-    width: root.content + 2 * root.inset;
-    height: 28px;
+    /// As wide as its text, for buttons with a width of their own.
+    out property <length> preferred-content: root.content + 2 * root.inset;
+    width: root.preferred-content;
+    height: 32px;
+    opacity: root.enabled ? 1 : 0.42;
     focus-on-click: false;
     accessible-role: button;
     accessible-label: root.text == "" ? root.tip : root.text;
@@ -146,8 +150,8 @@ export component Button inherits FocusScope {
 
     Rectangle {
         border-radius: min(root.radius, self.height / 2);
-        border-width: 1px;
-        border-color: root.has-focus ? #a5b4fc : root.outline-color;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? Look.focus : root.outline-color;
         background: root.hover ? root.hover-color : root.color;
     }
     icon := Icon {
@@ -164,7 +168,7 @@ export component Button inherits FocusScope {
         accessible-role: none; // the button says it
         text: root.text;
         color: root.hover ? root.hover-text-color : root.text-color;
-        font-size: 12px;
+        font-size: 13px;
         font-weight: root.weight;
     }
     touch := TouchArea {
@@ -175,4 +179,33 @@ export component Button inherits FocusScope {
     if root.tip != "": Tooltip {
         Tip { text: root.tip; }
     }
+}
+
+/// Starts something: one per screen.
+export component StartButton inherits Button {
+    icon-size: 0px;
+    inset: 22px;
+    weight: 600;
+    color: Look.start;
+    hover-color: Look.start-hover;
+    text-color: Look.on-start;
+}
+
+/// The next step of something that runs or has ended.
+export component StrongButton inherits Button {
+    inset: 16px;
+    weight: 600;
+    color: Look.text;
+    hover-color: Look.soft;
+    text-color: Look.ground;
+}
+
+/// Shows itself only under the pointer.
+export component QuietButton inherits Button {
+    icon-size: 0px;
+    inset: 10px;
+    color: transparent;
+    hover-color: Look.raised;
+    text-color: Look.soft;
+    hover-text-color: Look.text;
 }

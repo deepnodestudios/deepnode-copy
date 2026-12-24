@@ -1,8 +1,9 @@
-// First page of the detailed window: the files to copy, or those of the running transfer.
+// The files to copy, or those of the running transfer. Every row fills with its own progress.
 
-import { Button, Dir, Fonts, Icon } from "common.slint";
+import { Dir, Icon, QuietButton } from "common.slint";
 import { Icons } from "icons.slint";
-import { Badge, Label, Line, ListView, Say, TextField, Tick } from "widgets.slint";
+import { Look } from "look.slint";
+import { Fill, Label, Line, ListView, Say, Tick } from "widgets.slint";
 
 export enum RowKind { folder, file, source }
 export enum FileKind { other, archive, video, code, table }
@@ -30,28 +31,29 @@ export struct FileRow {
     inside: bool,
 }
 
-export struct QueueTexts {
-    title: string,
-    title-font: string,
-    route: string,
-    route-font: string,
-    speed: string,
-    speed-is-phase: bool,
-    completed: string,
-    count: string,
+export component KindIcon inherits Icon {
+    in property <FileKind> file-kind;
+    width: 16px;
+    height: 16px;
+    outline: root.file-kind == FileKind.archive ? Icons.file-archive
+        : root.file-kind == FileKind.video ? Icons.file-video
+        : root.file-kind == FileKind.code ? Icons.file-code
+        : root.file-kind == FileKind.table ? Icons.file-table
+        : Icons.file-text;
+    stroke: Look.soft;
 }
 
 /// Where the columns are, for the heading and the rows alike.
 component Columns inherits Rectangle {
-    private property <length> usable: root.width - 40px;
-    out property <length> size-end: 20px + root.usable * 0.54;
-    out property <length> note-start: 20px + root.usable * 0.575;
-    out property <length> bar-start: 20px + root.usable * 0.76;
-    out property <length> end: root.width - 32px;
+    private property <length> usable: root.width - 60px;
+    out property <length> size-end: 14px + root.usable * 0.60;
+    out property <length> note-start: 14px + root.usable * 0.645;
+    out property <length> note-end: root.width - 46px;
 }
 
 component Row inherits Columns {
     in property <FileRow> file;
+    in property <bool> paused;
     callback pressed(/* ctrl */ bool, /* shift */ bool);
     callback opened;
     callback menu(Point);
@@ -60,18 +62,14 @@ component Row inherits Columns {
 
     private property <bool> folder: root.file.kind == RowKind.folder;
     private property <bool> current: root.file.state == RowState.current;
-    private property <bool> over: root.file.state == RowState.done || root.file.state == RowState.failed || root.file.state == RowState.skipped;
-    private property <color> tone: root.file.state == RowState.done ? #34d399
-        : root.file.state == RowState.current ? #22d3ee
-        : root.file.state == RowState.failed ? #fb7185
-        : root.file.state == RowState.skipped ? #fbbf24
-        : #64748b;
+    private property <color> tone: root.file.state == RowState.done ? Look.good
+        : root.file.state == RowState.current ? Look.text
+        : root.file.state == RowState.failed ? Look.bad
+        : root.file.state == RowState.skipped ? Look.hold
+        : Look.faint;
 
-    height: root.folder ? 42px : 33px;
-    background: root.file.selected && !root.folder ? #17295a
-        : root.current ? (root.folder ? #0d162b : #0e1730)
-        : root.folder ? (touch.has-hover ? #11192e : #0a0f1d)
-        : touch.has-hover ? #0f1524 : transparent;
+    height: 36px;
+    background: root.file.selected && !root.folder ? Look.raised : touch.has-hover || more.over ? Look.raised.with-alpha(0.5) : transparent;
     accessible-role: list-item;
     accessible-label: root.file.name;
     accessible-description: root.file.note;
@@ -79,6 +77,10 @@ component Row inherits Columns {
     accessible-item-selected: root.file.selected;
     accessible-action-default => { root.folder ? root.folded() : root.pressed(false, false); }
 
+    Fill {
+        fraction: root.file.state == RowState.done || root.file.state == RowState.failed ? 1 : root.current ? root.file.fraction : 0;
+        tint: root.file.state == RowState.failed ? Look.bad-fill : !root.current ? Look.good-fill.with-alpha(0.09) : root.paused ? Look.hold-fill : Look.good-fill;
+    }
     touch := TouchArea {
         mouse-cursor: pointer;
         pointer-event(event) => {
@@ -92,202 +94,111 @@ component Row inherits Columns {
         }
         double-clicked => { root.opened(); }
     }
-    Rectangle {
-        x: Dir.x(0px, self.width, root.width);
-        width: 2px;
-        background: root.file.selected && !root.folder ? #60a5fa : root.current ? (root.folder ? #22d3ee : #3b82f6) : transparent;
-    }
-    if root.folder: fold := TouchArea {
-        x: Dir.x(20px, self.width, root.width);
-        width: 16px;
-        height: 16px;
-        mouse-cursor: pointer;
-        accessible-role: button;
-        accessible-label: root.file.collapsed ? Say.t("Klasörü genişlet", "Expand folder") : Say.t("Klasörü daralt", "Collapse folder");
-        accessible-action-default => { root.folded(); }
-        clicked => { root.folded(); }
-        Rectangle {
-            border-radius: 4px;
-            border-width: 1px;
-            border-color: fold.has-hover ? #64748b : #475569;
-            background: fold.has-hover ? #334155 : #1e293b;
-        }
-        Icon {
-            width: 11px;
-            height: 11px;
-            outline: root.file.collapsed ? Icons.plus : Icons.minus;
-            stroke: #e2e8f0;
-        }
-    }
     tick := Tick {
-        x: Dir.x(root.folder ? 44px : root.file.inside ? 48px : 44px, self.width, root.width);
+        x: Dir.x(root.file.inside ? 40px : 14px, self.width, root.width);
         label: root.file.name;
         checked: root.file.selected;
         partly: root.file.partly;
         clicked => { root.ticked(); }
     }
-    icon := Icon {
-        private property <length> at: root.file.inside ? 72px : 67px;
-        x: Dir.x(self.at, self.width, root.width);
-        width: 15px;
-        height: 15px;
-        outline: root.folder ? (root.file.collapsed ? Icons.folder : Icons.folder-open)
-            : root.file.file-kind == FileKind.archive ? Icons.file-archive
-            : root.file.file-kind == FileKind.video ? Icons.file-video
-            : root.file.file-kind == FileKind.code ? Icons.file-code
-            : root.file.file-kind == FileKind.table ? Icons.file-table
-            : Icons.file-text;
-        stroke: root.folder ? #fbbf24
-            : root.file.file-kind == FileKind.archive ? #38bdf8
-            : root.file.file-kind == FileKind.video ? #fbbf24
-            : root.file.file-kind == FileKind.code ? #34d399
-            : root.file.file-kind == FileKind.table ? #10b981
-            : #94a3b8;
+    if root.folder: fold := TouchArea {
+        x: Dir.x(38px, self.width, root.width);
+        width: 20px;
+        height: 24px;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.file.collapsed ? Say.t("Klasörü genişlet", "Expand folder") : Say.t("Klasörü daralt", "Collapse folder");
+        accessible-action-default => { root.folded(); }
+        clicked => { root.folded(); }
+        Icon {
+            width: 14px;
+            height: 14px;
+            outline: !root.file.collapsed ? Icons.down : Dir.rtl ? Icons.left : Icons.right;
+            stroke: fold.has-hover ? Look.text : Look.soft;
+        }
+    }
+    if root.folder: Icon {
+        x: Dir.x(62px, self.width, root.width);
+        width: 16px;
+        height: 16px;
+        outline: root.file.collapsed ? Icons.folder : Icons.folder-open;
+        stroke: Look.text;
+    }
+    if !root.folder: KindIcon {
+        x: Dir.x(root.file.inside ? 66px : 40px, self.width, root.width);
+        file-kind: root.file.file-kind;
     }
     name := Label {
-        private property <length> at: root.file.inside ? 96px : 91px;
-        private property <length> room: size.at - self.at - 12px - (root.folder ? count.width + 8px : 0px);
+        private property <length> at: root.folder ? 86px : root.file.inside ? 90px : 64px;
+        private property <length> room: size.at - self.at - 14px - (root.folder ? count.preferred-width + 10px : 0px);
         x: Dir.x(self.at, self.width, root.width);
         width: min(self.preferred-width, self.room);
         text: root.file.name;
         tip: root.file.path;
         font-family: root.file.name-font;
-        color: root.file.selected && !root.folder ? white : root.current && !root.folder ? #93c5fd : #e2e8f0;
-        font-size: 12px;
-        font-weight: root.folder || root.file.selected || root.current ? 600 : 500;
+        color: Look.text;
+        font-size: 13px;
+        font-weight: root.folder || root.current ? 600 : 400;
     }
-    count := Rectangle {
+    count := Text {
         visible: root.folder;
-        x: Dir.x(name.at + name.width + 8px, self.width, root.width);
-        width: root.folder ? count-text.preferred-width + 12px : 0px;
-        height: 20px;
-        border-radius: 4px;
-        border-width: 1px;
-        border-color: #33415580;
-        background: #1e293b99;
-        count-text := Text {
-            text: root.file.count;
-            color: #94a3b8;
-            font-size: 10px;
-            font-family: Fonts.mono;
-        }
+        x: Dir.x(name.at + name.width + 10px, self.width, root.width);
+        text: root.file.count;
+        color: Look.soft;
+        font-size: 12px;
     }
     size := Text {
         private property <length> at: root.size-end - self.preferred-width;
         x: Dir.x(self.at, self.preferred-width, root.width);
         text: root.file.size;
-        color: #cbd5e1;
-        font-size: 12px;
-        font-family: Fonts.mono;
-        font-weight: root.folder ? 600 : 400;
+        color: Look.soft;
+        font-size: 13px;
     }
     Label {
         x: Dir.x(root.note-start, self.width, root.width);
-        width: root.bar-start - root.note-start - 12px;
-        text: root.file.note;
+        width: root.note-end - root.note-start - 6px;
+        text: root.current ? Say.percent(root.file.fraction) + ", " + root.file.note : root.file.note;
         tip: root.file.state == RowState.failed ? root.file.note : "";
         color: root.tone;
-        font-size: 12px;
-        font-family: Fonts.mono;
-        font-weight: root.current || root.file.state == RowState.done ? 600 : 400;
+        font-size: 13px;
+        font-weight: root.current ? 600 : 400;
     }
-    bar := Rectangle {
-        private property <length> right: root.end - 52px;
-        x: Dir.x(root.bar-start, self.width, root.width);
-        width: self.right - root.bar-start;
-        height: root.folder ? 10px : 8px;
-        border-radius: self.height / 2;
-        border-width: 1px;
-        border-color: #33415580;
-        background: #1e293bcc;
-        Rectangle {
-            x: Dir.x(1px, self.width, parent.width);
-            width: (parent.width - 2px) * (root.over ? 1 : root.current ? clamp(root.file.fraction, 0, 1) : 0);
-            height: parent.height - 2px;
-            border-radius: min(self.height, self.width) / 2;
-            background: root.file.state == RowState.done ? @linear-gradient(90deg, #10b981 0%, #2dd4bf 100%)
-                : root.file.state == RowState.failed ? #f43f5e
-                : root.file.state == RowState.skipped ? #f59e0b
-                : @linear-gradient(90deg, #3b82f6 0%, #22d3ee 50%, #5eead4 100%);
-        }
+    more := QuietButton {
+        out property <bool> over: false;
+        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        width: 28px;
+        height: 26px;
+        inset: 6px;
+        icon-size: 16px;
+        opacity: touch.has-hover || self.has-focus || root.file.selected ? 1 : 0;
+        hover-color: Look.hover;
+        tip: Say.t("İşlemler", "Actions");
+        outline: Icons.more;
+        filled-icon: true;
+        clicked => { root.menu({ x: self.absolute-position.x, y: self.absolute-position.y + self.height + 2px }); }
     }
-    percent := Text {
-        x: Dir.x(root.end - self.preferred-width, self.preferred-width, root.width);
-        text: root.file.state == RowState.done ? "100%"
-            : root.file.state == RowState.failed ? Say.t("Hata", "Fail")
-            : root.file.state == RowState.skipped ? Say.t("Atla", "Skip")
-            : round(root.file.fraction * 100) + "%";
-        color: root.tone;
-        font-size: root.file.state == RowState.failed || root.file.state == RowState.skipped ? 10px : 11px;
-        font-weight: 600;
-        font-family: Fonts.mono;
-    }
-    if root.file.state == RowState.done: Icon {
-        x: Dir.x(root.end - percent.preferred-width - 16px, self.width, root.width);
-        width: 12px;
-        height: 12px;
-        outline: Icons.done;
-        stroke: #34d399;
-    }
-    Rectangle { y: root.height - 1px; height: 1px; background: #17213680; }
+    Rectangle { y: root.height - 1px; height: 1px; background: Look.line; }
 }
 
 component HeadingText inherits Text {
-    color: #94a3b8;
-    font-size: 11px;
-    font-weight: 700;
-    font-family: Fonts.mono;
-    letter-spacing: 0.4px;
+    color: Look.faint;
+    font-size: 12px;
 }
 
-component Action inherits Button {
-    height: 26px;
-    inset: 10px;
-    icon-size: 12px;
-    radius: 8px;
-    weight: 500;
-    color: #141b2d;
-    hover-color: #1e293b;
-    outline-color: #33415599;
-    text-color: root.enabled ? #cbd5e1 : #64748b;
-    hover-text-color: white;
-    opacity: root.enabled ? 1 : 0.75;
-}
-
-export component QueuePage inherits Rectangle {
-    in property <QueueTexts> texts;
+export component FileList inherits Rectangle {
+    in property <string> title;
     in property <[FileRow]> rows;
-    in-out property <string> destination;
-    /// A transfer runs.
+    /// A transfer runs, or waits for the user.
     in property <bool> active;
     in property <bool> paused;
-    in property <bool> can-start;
-    in property <bool> can-retry;
     in property <bool> any-selected;
     in property <bool> all-selected;
     /// Files hover over the window, coming from Explorer.
     in property <bool> dropping;
-    in property <string> copy-text;
-    in property <string> move-text;
-    in property <string> pause-text;
-    in property <string> resume-text;
-    in property <string> cancel-text;
-    /// Where files can be dropped to become the target folder.
-    out property <Point> target-position: target.absolute-position;
-    out property <length> target-width: target.width;
-    out property <length> target-height: target.height;
 
-    callback drag;
-    callback destination-edited(string);
-    callback browse;
-    callback begin(string);
-    callback pause-or-resume;
-    callback cancel;
     callback add-files;
     callback add-folder;
     callback remove;
-    callback skip;
-    callback retry;
     callback clear;
     callback toggle-all;
     callback row-pressed(int, bool, bool);
@@ -296,284 +207,78 @@ export component QueuePage inherits Rectangle {
     callback row-ticked(int);
     callback row-folded(int);
 
+    min-height: 140px;
+    border-radius: 14px;
+    border-width: root.dropping ? 2px : 1px;
+    border-color: root.dropping ? Look.start : Look.line;
+    background: Look.panel;
+    clip: true;
+
     VerticalLayout {
-        // What is copied where, and how fast
-        Rectangle {
-            height: 83px;
-            background: #0a0e1a;
-            TouchArea {
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                        root.drag();
-                    }
-                }
-            }
-            Label {
-                x: Dir.x(16px, self.width, parent.width);
-                y: 19px;
-                width: speed.at - 32px;
-                text: root.texts.title;
-                font-family: root.texts.title-font;
-                color: white;
-                font-size: 16px;
-                font-weight: 700;
-            }
-            Label {
-                x: Dir.x(16px, self.width, parent.width);
-                y: 45px;
-                width: done.at - 52px;
-                text: root.texts.route;
-                tip: root.texts.route;
-                font-family: root.texts.route-font;
-                color: #94a3b8;
-                font-size: 12px;
-            }
-            speed := Text {
-                private property <length> at: parent.width - 16px - self.preferred-width;
-                x: Dir.x(self.at, self.preferred-width, parent.width);
-                y: 32px - self.height / 2;
-                text: root.texts.speed;
-                color: root.texts.speed-is-phase ? #fcd34d : #22d3ee;
-                font-size: root.texts.speed-is-phase ? 18px : 24px;
-                font-weight: 800;
-                font-family: Fonts.mono;
-            }
-            done := Text {
-                private property <length> at: parent.width - 16px - self.preferred-width;
-                x: Dir.x(self.at, self.preferred-width, parent.width);
-                y: 51px;
-                text: root.texts.completed;
-                color: #34d399;
-                font-size: 12px;
-                font-weight: 500;
-                font-family: Fonts.mono;
-            }
-            Icon {
-                x: Dir.x(done.at - 20px, self.width, parent.width);
-                y: 52px;
-                width: 14px;
-                height: 14px;
-                outline: Icons.done;
-                stroke: #34d399;
-            }
-            Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
-        }
-
-        // Target folder and start
-        Rectangle {
-            height: 55px;
-            Line {
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 12px;
-                target := Rectangle {
-                    height: 34px;
-                    max-width: 448px;
-                    horizontal-stretch: 1000;
-                    border-radius: 12px;
-                    border-width: root.dropping ? 2px : 1px;
-                    border-color: root.dropping ? #22d3ee : destination.active ? #3b82f6 : #1e293b;
-                    background: #0c101d;
-                    Line {
-                        padding-left: Dir.rtl ? 6px : 11px;
-                        padding-right: Dir.rtl ? 11px : 6px;
-                        spacing: 8px;
-                        Text {
-                            text: Say.t("HEDEF:", "TARGET:");
-                            color: #64748b;
-                            font-size: 11px;
-                            font-weight: 600;
-                            letter-spacing: 0.5px;
-                        }
-                        destination := TextField {
-                            height: 24px;
-                            horizontal-stretch: 1;
-                            text <=> root.destination;
-                            label: Say.t("Hedef", "Target");
-                            placeholder: Say.t("Hedef Klasör (Örn: D:\\Yedekler)...", "Target Folder...");
-                            font: Fonts.mono;
-                            edited(text) => { root.destination-edited(text); }
-                        }
-                        Button {
-                            height: 21px;
-                            inset: 10px;
-                            icon-size: 0px;
-                            radius: 8px;
-                            weight: 500;
-                            text: Say.t("Gözat", "Browse");
-                            color: #162035;
-                            hover-color: #2563eb;
-                            outline-color: transparent;
-                            text-color: #cbd5e1;
-                            hover-text-color: white;
-                            clicked => { root.browse(); }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if !root.active: Button {
-                    text: root.copy-text;
-                    inset: 16px;
-                    outline: Icons.zap;
-                    enabled: root.can-start;
-                    opacity: root.can-start ? 1 : 0.4;
-                    color: #059669;
-                    hover-color: #10b981;
-                    outline-color: transparent;
-                    text-color: white;
-                    clicked => { root.begin("copy"); }
-                }
-                if !root.active: Button {
-                    text: root.move-text;
-                    inset: 16px;
-                    outline: Icons.folder-open;
-                    enabled: root.can-start;
-                    opacity: root.can-start ? 1 : 0.4;
-                    color: #d97706;
-                    hover-color: #f59e0b;
-                    outline-color: transparent;
-                    text-color: white;
-                    clicked => { root.begin("move"); }
-                }
-                if root.active: Button {
-                    text: root.paused ? root.resume-text : root.pause-text;
-                    inset: 16px;
-                    outline: root.paused ? Icons.play : Icons.pause;
-                    filled-icon: true;
-                    color: root.paused ? #059669 : #d97706;
-                    hover-color: root.paused ? #10b981 : #f59e0b;
-                    outline-color: transparent;
-                    text-color: white;
-                    clicked => { root.pause-or-resume(); }
-                }
-                if root.active: Button {
-                    text: root.cancel-text;
-                    outline: Icons.x;
-                    weight: 500;
-                    hover-color: #2e0a1a;
-                    outline-color: #334155;
-                    text-color: #cbd5e1;
-                    hover-text-color: #fb7185;
-                    clicked => { root.cancel(); }
-                }
-            }
-            Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
-        }
-
+        padding: 1px;
         // What can be done with the list
         Rectangle {
-            height: 43px;
-            background: #0a0e19;
+            height: 44px;
             Line {
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 6px;
-                Action {
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 2px;
+                Text {
+                    text: root.title;
+                    color: Look.text;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+                Rectangle { width: 10px; }
+                QuietButton {
                     text: Say.t("Dosya Ekle", "Add Files");
-                    tip: Say.t("Listeye dosya ekle", "Add files to list");
+                    icon-size: 14px;
                     outline: Icons.file-plus;
-                    color: #2563eb;
-                    hover-color: #3b82f6;
-                    outline-color: transparent;
-                    text-color: white;
                     clicked => { root.add-files(); }
                 }
-                Action {
+                QuietButton {
                     text: Say.t("Klasör Ekle", "Add Folder");
-                    tip: Say.t("Listeye klasör ekle", "Add folder to list");
+                    icon-size: 14px;
                     outline: Icons.folder-plus;
                     clicked => { root.add-folder(); }
                 }
-                Rectangle { width: 9px; height: 16px; Rectangle { width: 1px; background: #1e293b; } }
-                Action {
-                    text: Say.t("Listeden Çıkar", "Remove");
-                    tip: Say.t("Seçilen dosyaları listeden kaldır", "Remove selected files from queue");
-                    outline: Icons.trash;
-                    enabled: root.any-selected;
-                    color: root.any-selected ? #2a0d1c : #141b2d;
-                    hover-color: #4c0f26;
-                    outline-color: root.any-selected ? #88133799 : #1e293b;
-                    text-color: root.any-selected ? #fda4af : #64748b;
-                    hover-text-color: #fecdd3;
-                    clicked => { root.remove(); }
-                }
-                Action {
-                    text: Say.t("Atla", "Skip");
-                    tip: Say.t("Seçilen dosyayı veya mevcut kopyalamayı atla", "Skip selected file or active copy");
-                    outline: Icons.skip;
-                    enabled: root.active;
-                    color: root.active ? #281a0b : #141b2d;
-                    hover-color: #45290a;
-                    outline-color: root.active ? #78350f99 : #1e293b;
-                    text-color: root.active ? #fcd34d : #64748b;
-                    hover-text-color: #fde68a;
-                    clicked => { root.skip(); }
-                }
-                if root.can-retry: Action {
-                    text: Say.t("Tekrar Dene", "Retry");
-                    tip: Say.t("Hatalı ve atlanan dosyaları yeniden dene", "Retry failed and skipped files");
-                    outline: Icons.rerun;
-                    color: #06281f;
-                    hover-color: #064e3b;
-                    outline-color: #065f4699;
-                    text-color: #6ee7b7;
-                    hover-text-color: #a7f3d0;
-                    clicked => { root.retry(); }
-                }
-                Action {
-                    text: Say.t("Temizle", "Clear");
-                    tip: root.active
-                        ? Say.t("Aktarım sürerken kuyruk temizlenemez", "Queue cannot be cleared during an active transfer")
-                        : Say.t("Kuyruğu Temizle", "Clear Queue");
-                    outline: Icons.eraser;
-                    enabled: !root.active;
-                    outline-color: #1e293b;
-                    text-color: root.active ? #475569 : #94a3b8;
-                    clicked => { root.clear(); }
-                }
                 Rectangle { horizontal-stretch: 1; }
-                Text {
-                    text: root.texts.count;
-                    color: root.any-selected ? #22d3ee : #94a3b8;
-                    font-size: 11px;
-                    font-family: Fonts.mono;
-                }
-                Button {
-                    height: 20px;
-                    inset: 8px;
-                    icon-size: 0px;
-                    radius: 4px;
-                    weight: 400;
+                QuietButton {
+                    enabled: root.rows.length > 0;
                     text: root.all-selected ? Say.t("Seçimi Kaldır", "Deselect") : Say.t("Tümünü Seç", "Select All");
-                    color: #1e293b99;
-                    hover-color: #334155;
-                    outline-color: transparent;
-                    text-color: #cbd5e1;
                     clicked => { root.toggle-all(); }
                 }
+                QuietButton {
+                    enabled: root.any-selected;
+                    text: Say.t("Listeden Çıkar", "Remove");
+                    tip: Say.t("Seçilen dosyaları listeden kaldır", "Remove selected files from the list");
+                    hover-text-color: Look.bad;
+                    clicked => { root.remove(); }
+                }
+                QuietButton {
+                    enabled: !root.active && root.rows.length > 0;
+                    text: Say.t("Temizle", "Clear");
+                    tip: root.active ? Say.t("Aktarım sürerken liste temizlenemez", "The list cannot be cleared while a transfer runs") : Say.t("Listeyi temizle", "Clear the list");
+                    hover-text-color: Look.bad;
+                    clicked => { root.clear(); }
+                }
             }
-            Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
         }
-
-        heading := Columns {
-            height: 37px;
-            background: #090d18;
+        if root.rows.length > 0: heading := Columns {
+            height: 26px;
             Tick {
-                x: Dir.x(20px, self.width, parent.width);
+                x: Dir.x(14px, self.width, parent.width);
                 label: Say.t("Tümünü Seç", "Select All");
                 checked: root.all-selected;
                 clicked => { root.toggle-all(); }
             }
-            HeadingText { x: Dir.x(44px, self.width, parent.width); text: Say.t("DOSYA ADI", "FILENAME"); }
-            HeadingText { x: Dir.x(heading.size-end - self.width, self.width, parent.width); text: Say.t("BOYUT", "SIZE"); }
-            HeadingText { x: Dir.x(heading.note-start, self.width, parent.width); text: Say.t("HIZ / DOĞRULAMA", "SPEED / VERIFY"); }
-            HeadingText { x: Dir.x(heading.end - self.width, self.width, parent.width); text: Say.t("İLERLEME", "PROGRESS"); }
-            Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
+            HeadingText { x: Dir.x(40px, self.width, parent.width); text: Say.t("Ad", "Name"); }
+            HeadingText { x: Dir.x(heading.size-end - self.width, self.width, parent.width); text: Say.t("Boyut", "Size"); }
+            HeadingText { x: Dir.x(heading.note-start, self.width, parent.width); text: Say.t("Durum", "Status"); }
         }
-
+        Rectangle { height: 1px; background: Look.line; }
         body := Rectangle {
             vertical-stretch: 1;
-            min-height: 100px;
             TouchArea {
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
@@ -585,6 +290,7 @@ export component QueuePage inherits Rectangle {
                 for row[i] in root.rows: Row {
                     width: parent.visible-width;
                     file: row;
+                    paused: root.paused;
                     pressed(ctrl, shift) => { root.row-pressed(i, ctrl, shift); }
                     opened => { root.row-opened(i); }
                     menu(at) => { root.row-menu(i, at); }
@@ -593,75 +299,24 @@ export component QueuePage inherits Rectangle {
                 }
             }
             if root.rows.length == 0: Rectangle {
-                x: 8px;
-                y: 8px;
-                width: parent.width - 16px;
-                height: parent.height - 16px;
-                border-radius: 16px;
-                border-width: root.dropping ? 2px : 0px;
-                border-color: #22d3ee;
-                background: root.dropping ? #0c1a35 : transparent;
+                background: root.dropping ? Look.good-fill : transparent;
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        height: 64px;
-                        Rectangle {
-                            width: 64px;
-                            border-radius: 16px;
-                            border-width: 1px;
-                            border-color: #3b82f64d;
-                            background: #0e1730;
-                            Icon {
-                                width: 32px;
-                                height: 32px;
-                                outline: Icons.folder-plus;
-                                stroke: #60a5fa;
-                            }
-                        }
-                    }
-                    Rectangle { height: 16px; }
+                    spacing: 6px;
                     Text {
                         horizontal-alignment: center;
                         text: root.dropping
-                            ? Say.t("Klasör veya dosyaları buraya bırakın", "Release to drop files or folders here")
-                            : Say.t("Dosya veya klasörleri buraya sürükleyip bırakın", "Drag and drop files or folders here");
-                        color: white;
-                        font-size: 14px;
-                        font-weight: 700;
+                            ? Say.t("Bırak, listeye eklensin", "Release to add them")
+                            : Say.t("Dosya veya klasörleri buraya sürükle", "Drag files or folders here");
+                        color: Look.text;
+                        font-size: 17px;
+                        font-weight: 600;
                     }
-                    Rectangle { height: 4px; }
                     Text {
                         horizontal-alignment: center;
-                        text: Say.t("Dosyaları veya klasörleri doğrudan Windows Gezgini'nden buraya sürükleyebilirsiniz.", "Drag files or folders directly from Windows Explorer here.");
-                        color: #94a3b8;
-                        font-size: 12px;
-                    }
-                    Rectangle { height: 16px; }
-                    Rectangle {
-                        height: 34px;
-                        Line {
-                            alignment: center;
-                            spacing: 12px;
-                            Button {
-                                height: 34px;
-                                inset: 16px;
-                                text: Say.t("Dosya Ekle", "Add Files");
-                                outline: Icons.file-plus;
-                                color: #2563eb;
-                                hover-color: #3b82f6;
-                                outline-color: transparent;
-                                text-color: white;
-                                clicked => { root.add-files(); }
-                            }
-                            Button {
-                                height: 34px;
-                                inset: 16px;
-                                text: Say.t("Klasör Ekle", "Add Folder");
-                                outline: Icons.folder-plus;
-                                outline-color: #334155;
-                                clicked => { root.add-folder(); }
-                            }
-                        }
+                        text: Say.t("Bir klasörü hedef kutusuna bırakırsan hedef olur.", "Drop a folder on the target box to make it the target.");
+                        color: Look.faint;
+                        font-size: 13px;
                     }
                 }
             }

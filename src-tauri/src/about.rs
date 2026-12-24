@@ -17,6 +17,8 @@ pub struct About {
     /// Where the newer version can be downloaded.
     url: RefCell<Option<String>>,
     looked_for_staged: Cell<Instant>,
+    /// The settings page asks by itself once.
+    asked: Cell<bool>,
 }
 
 impl About {
@@ -26,7 +28,12 @@ impl About {
                 log_engine(&format!("the mail program could not be opened: {e}"));
             }
         });
-        Self { request: Cell::new(0), url: RefCell::default(), looked_for_staged: Cell::new(Instant::now()) }
+        Self {
+            request: Cell::new(0),
+            url: RefCell::default(),
+            looked_for_staged: Cell::new(Instant::now()),
+            asked: Cell::new(false),
+        }
     }
 
     pub fn show_texts(&self, details: &Details) {
@@ -44,7 +51,6 @@ impl About {
             downloading: strings.downloading.replace("{n}", &percent).into(),
             installing: strings.install_started.into(),
             retry: strings.retry_download.into(),
-            close: strings.close.into(),
         });
     }
 
@@ -55,8 +61,7 @@ impl About {
 
     pub fn opened(&self, details: &Details) {
         self.look_for_staged(details);
-        // A download goes on while the dialog is closed.
-        if !matches!(details.window.get_update_step(), UpdateStep::Downloading | UpdateStep::Installing) {
+        if !self.asked.replace(true) {
             self.check(details);
         }
     }
@@ -66,7 +71,7 @@ impl About {
         details.window.set_update_staged(crate::staged_update().unwrap_or_default().into());
     }
 
-    /// While the dialog is open.
+    /// While the settings page is open.
     pub fn tick(&self, details: &Details) {
         if self.looked_for_staged.get().elapsed() > Duration::from_secs(2) {
             self.look_for_staged(details);
