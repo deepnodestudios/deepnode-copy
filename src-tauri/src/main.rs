@@ -7,10 +7,19 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 use tokio::sync::{mpsc, Mutex};
 
+mod copy_window;
 mod dialog;
+mod jobs;
 mod popup;
-mod popup_settings;
+mod screens;
+mod settings;
 mod signals;
+mod taskbar;
+mod texts;
+/// The native windows, laid out in `ui/*.slint`.
+mod ui {
+    slint::include_modules!();
+}
 
 use deepnode_core::conflict::policy::ConflictPolicy;
 use deepnode_core::engine::config::{TransferConfig, TransferMode, VerifyMode};
@@ -74,22 +83,66 @@ impl LaunchArgs {
     }
 }
 
-/// A copy or move for the web UI's queue, which runs it with the user's settings.
+/// Files the detailed screen should list, from a command line without a complete job.
 #[derive(serde::Serialize, Clone, Debug)]
-struct WaitingJob {
+pub struct StagedSources {
     sources: Vec<String>,
-    destination: String,
-    mode: String,
-    conflict_policy: Option<String>,
+    destination: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+/// What the engine does with the current file once its bytes are copied.
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase", tag = "kind")]
+pub enum FilePhase {
+    Writing,
+    Verifying { percent: u64 },
+}
+
+/// The running transfer, or the last one.
+#[derive(serde::Serialize, Clone, Debug, Default)]
 pub struct CurrentTransferState {
-    pub status: String, // "idle", "transferring", "paused", "completed", "canceled", "failed"
+    /// "idle", "scanning", "transferring", "paused", "completed", "canceled" or "failed"
+    pub status: String,
     pub stats: TransferStats,
     pub files: Vec<FileItem>,
-    pub launch_args: LaunchArgs,
+    pub sources: Vec<String>,
+    pub destination: Option<String>,
     pub active_conflict: Option<ConflictInfo>,
+    pub phase: Option<FilePhase>,
+    /// Why it stopped, until the user has been told.
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
+impl CurrentTransferState {
+    /// A new transfer: nothing of the last one stays visible.
+    pub fn begin(&mut self, sources: &[String], destination: &str) {
+        *self = Self {
+            status: "scanning".to_string(),
+            sources: sources.to_vec(),
+            destination: Some(destination.to_string()),
+            ..Self::default()
+        };
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "scanning" | "transferring" | "paused")
+    }
+
+    fn cancel_open_files(&mut self) {
+        for file in self.files.iter_mut() {
+            if matches!(file.status, FileItemStatus::Copying | FileItemStatus::Pending) {
+                file.status = FileItemStatus::Canceled;
+            }
+        }
+    }
+}
+
+/// What the web UI shows besides the transfer itself.
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct AppView {
+    queue: jobs::QueueView,
+    pinned: bool,
 }
 
 #[derive(Clone)]
@@ -97,19 +150,25 @@ pub struct AppState {
     pub pause_flag: Arc<AtomicBool>,
     pub cancel_flag: Arc<AtomicBool>,
     pub skip_flag: Arc<AtomicBool>,
+    /// A transfer has the engine, from before its scan until `jobs::ended`.
+    busy: Arc<AtomicBool>,
+    transfer_claimed: Arc<tokio::sync::Notify>,
     pub is_worker_running: Arc<AtomicBool>,
     pub skipped_ids: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     pub last_failed_items: Arc<Mutex<Vec<FileItem>>>,
     pub last_config: Arc<Mutex<Option<TransferConfig>>>,
     /// Directory work of the last transfer, so a retried move can still remove emptied folders.
     pub last_folders: Arc<Mutex<FolderPlan>>,
-    /// Jobs queued in the UI. The "when finished" action waits for the last one.
-    pub pending_jobs: Arc<std::sync::atomic::AtomicUsize>,
-    /// Jobs the UI has not fetched yet: it may still be loading, or already be closing.
-    waiting_jobs: Arc<std::sync::Mutex<Vec<WaitingJob>>>,
+    jobs: Arc<std::sync::Mutex<jobs::Jobs>>,
+    staged: Arc<std::sync::Mutex<Option<StagedSources>>>,
+    screens: Arc<std::sync::Mutex<screens::Screens>>,
+    creating_details: Arc<tokio::sync::Mutex<()>>,
+    /// "Always on top".
+    pinned: Arc<AtomicBool>,
     /// Raised while a new job would have to queue, for choice windows open in other processes.
     transfer_signal: Arc<std::sync::Mutex<Option<signals::Signal>>>,
-    /// Set while the app shuts down. `received_args` are then left for a fresh process.
+    /// Set, while `jobs` is locked, when the app shuts down. Requests are then left for a fresh
+    /// process.
     pub closing: Arc<AtomicBool>,
     /// Requests of other processes that were confirmed to them but not handled yet.
     received_args: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
@@ -119,6 +178,75 @@ pub struct AppState {
     pub db: Arc<Mutex<Option<Database>>>,
     pub conflict_sender: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<ConflictResolutionChoice>>>>,
     pub transfer_state: Arc<tokio::sync::Mutex<CurrentTransferState>>,
+}
+
+impl AppState {
+    fn new(db: Option<Database>) -> Self {
+        let idle = CurrentTransferState { status: "idle".to_string(), ..Default::default() };
+        Self {
+            pause_flag: Default::default(),
+            cancel_flag: Default::default(),
+            skip_flag: Default::default(),
+            busy: Default::default(),
+            transfer_claimed: Default::default(),
+            is_worker_running: Default::default(),
+            skipped_ids: Default::default(),
+            last_failed_items: Default::default(),
+            last_config: Default::default(),
+            last_folders: Default::default(),
+            jobs: Default::default(),
+            staged: Default::default(),
+            screens: Default::default(),
+            creating_details: Default::default(),
+            pinned: Default::default(),
+            transfer_signal: Default::default(),
+            closing: Default::default(),
+            received_args: Default::default(),
+            accepts_requests: Arc::new(Mutex::new(true)),
+            db: Arc::new(Mutex::new(db)),
+            conflict_sender: Default::default(),
+            transfer_state: Arc::new(Mutex::new(idle)),
+        }
+    }
+
+    pub fn jobs(&self) -> std::sync::MutexGuard<'_, jobs::Jobs> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn screens(&self) -> std::sync::MutexGuard<'_, screens::Screens> {
+        self.screens.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn screen(&self) -> screens::Screen {
+        self.screens().current()
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned.load(Ordering::SeqCst)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Reserves the engine. A pause or cancel from here on is meant for the new transfer.
+    pub fn claim_transfer(&self) -> bool {
+        let claimed = self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        if claimed {
+            self.pause_flag.store(false, Ordering::SeqCst);
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            self.transfer_claimed.notify_one();
+        }
+        claimed
+    }
+
+    pub fn release_transfer(&self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+
+    pub fn view(&self) -> AppView {
+        AppView { queue: self.jobs().view(), pinned: self.is_pinned() }
+    }
 }
 
 fn recombine_split_paths(tokens: &[String]) -> Vec<String> {
@@ -370,33 +498,30 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
 }
 
 #[tauri::command]
-async fn set_always_on_top(window: Window, always_on_top: bool) -> Result<(), String> {
-    window.set_always_on_top(always_on_top).map_err(|e| e.to_string())
+fn set_always_on_top(app: AppHandle, state: State<'_, AppState>, always_on_top: bool) {
+    screens::set_pinned(&app, &state, always_on_top);
+}
+
+/// From the detailed screen back to the small window.
+#[tauri::command]
+fn show_compact_window(app: AppHandle, state: State<'_, AppState>) {
+    screens::shrink_details(&app, &state);
 }
 
 #[tauri::command]
-async fn set_conflict_mode(window: Window, active: bool, is_compact: bool) -> Result<(), String> {
-    log_engine(&format!("set_conflict_mode: active={}, is_compact={}", active, is_compact));
-    if is_compact {
-        let size = if active {
-            tauri::LogicalSize::new(580.0, 420.0)
-        } else {
-            tauri::LogicalSize::new(580.0, 190.0)
-        };
-        window.set_size(size).map_err(|e| e.to_string())
-    } else {
-        Ok(())
-    }
+fn get_app_state(state: State<'_, AppState>) -> AppView {
+    state.view()
 }
 
 #[tauri::command]
-async fn toggle_compact_mode(window: Window, compact: bool) -> Result<(), String> {
-    let size = if compact {
-        tauri::LogicalSize::new(580.0, 190.0)
-    } else {
-        tauri::LogicalSize::new(960.0, 640.0)
-    };
-    window.set_size(size).map_err(|e| e.to_string())
+fn clear_queue(app: AppHandle, state: State<'_, AppState>) {
+    jobs::clear(&app, &state);
+}
+
+/// Files from a command line that the detailed screen has not listed yet.
+#[tauri::command]
+fn take_staged_sources(state: State<'_, AppState>) -> Option<StagedSources> {
+    state.staged.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 #[tauri::command]
@@ -413,19 +538,34 @@ async fn toggle_maximize_window(window: Window) -> Result<(), String> {
     }
 }
 
+async fn set_paused(app: &AppHandle, state: &AppState, paused: bool) {
+    let mut transfer = state.transfer_state.lock().await;
+    if !transfer.is_active() {
+        return;
+    }
+    state.pause_flag.store(paused, Ordering::SeqCst);
+    // During the scan the flag alone waits for the first file.
+    if transfer.status != "scanning" {
+        transfer.status = if paused { "paused" } else { "transferring" }.to_string();
+        let event = if paused { EngineEvent::TransferPaused } else { EngineEvent::TransferResumed };
+        let _ = app.emit("engine_event", &event);
+    }
+}
+
+pub async fn toggle_pause(app: &AppHandle, state: &AppState) {
+    let paused = state.pause_flag.load(Ordering::SeqCst);
+    set_paused(app, state, !paused).await;
+}
+
 #[tauri::command]
-async fn pause_transfer(state: State<'_, AppState>) -> Result<(), String> {
-    state.pause_flag.store(true, Ordering::Relaxed);
-    let mut cur = state.transfer_state.lock().await;
-    cur.status = "paused".to_string();
+async fn pause_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    set_paused(&app, &state, true).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn resume_transfer(state: State<'_, AppState>) -> Result<(), String> {
-    state.pause_flag.store(false, Ordering::Relaxed);
-    let mut cur = state.transfer_state.lock().await;
-    cur.status = "transferring".to_string();
+async fn resume_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    set_paused(&app, &state, false).await;
     Ok(())
 }
 
@@ -438,7 +578,7 @@ fn cleanup_partial_files_slice(_files: &[FileItem], _dest_dir: Option<&Path>) {
 async fn cleanup_partial_transfers(state: &AppState) {
     let (files, dest_dir) = {
         let guard = state.transfer_state.lock().await;
-        let dest = guard.launch_args.destination.as_ref().map(PathBuf::from);
+        let dest = guard.destination.as_ref().map(PathBuf::from);
         (guard.files.clone(), dest)
     };
     cleanup_partial_files_slice(&files, dest_dir.as_deref());
@@ -448,30 +588,29 @@ async fn cleanup_partial_transfers(state: &AppState) {
 fn cleanup_partial_transfers_sync(state: &AppState) {
     let (files, dest_dir) = {
         let guard = state.transfer_state.blocking_lock();
-        let dest = guard.launch_args.destination.as_ref().map(PathBuf::from);
+        let dest = guard.destination.as_ref().map(PathBuf::from);
         (guard.files.clone(), dest)
     };
     cleanup_partial_files_slice(&files, dest_dir.as_deref());
 }
 
-#[tauri::command]
-async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    log_engine("cancel_transfer command invoked: signaling cancel_flag and cleaning up partial files");
+/// Cancels the running transfer and waits until it has wound up.
+pub async fn stop_transfer(app: &AppHandle, state: &AppState) {
+    log_engine("stop_transfer: signaling cancel_flag and cleaning up partial files");
     state.cancel_flag.store(true, Ordering::SeqCst);
 
     // Unblock any conflict sender
-    let mut lock = state.conflict_sender.lock().await;
-    if let Some(tx) = lock.take() {
+    if let Some(tx) = state.conflict_sender.lock().await.take() {
         let _ = tx.send(ConflictResolutionChoice {
             action: "skip".to_string(),
             apply_to_all: false,
         });
     }
 
-    // Wait up to 2000ms for worker thread to exit coordinator loop and write DB records
+    // Wait up to 2000ms for the worker to exit its loop and write its DB records
     let start = std::time::Instant::now();
-    while state.is_worker_running.load(Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_millis(2000) {
-        tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+    while state.is_busy() && start.elapsed() < std::time::Duration::from_millis(2000) {
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     }
 
     // Ensure status is marked canceled in transfer_state
@@ -479,6 +618,8 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(
         let mut cur = state.transfer_state.lock().await;
         cur.status = "canceled".to_string();
         cur.active_conflict = None;
+        cur.stats.current_speed_bps = 0;
+        cur.stats.eta_seconds = 0;
         for file in cur.files.iter_mut() {
             if file.status == FileItemStatus::Copying
                 || file.status == FileItemStatus::Pending
@@ -490,7 +631,7 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(
     }
 
     // Clean up partial files
-    cleanup_partial_transfers(&state).await;
+    cleanup_partial_transfers(state).await;
 
     // Finalize any in_progress session in DB as canceled
     {
@@ -501,6 +642,11 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(
     }
 
     let _ = app.emit("engine_event", &EngineEvent::TransferCanceled);
+}
+
+#[tauri::command]
+async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    jobs::cancel(&app, &state).await;
     Ok(())
 }
 
@@ -509,11 +655,14 @@ async fn start_dragging(window: Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn skip_current_file(state: State<'_, AppState>) -> Result<(), String> {
-    log_engine("skip_current_file command invoked");
+pub fn skip_current(state: &AppState) {
+    log_engine("skipping the current file");
     state.skip_flag.store(true, Ordering::SeqCst);
-    Ok(())
+}
+
+#[tauri::command]
+fn skip_current_file(state: State<'_, AppState>) {
+    skip_current(&state);
 }
 
 #[tauri::command]
@@ -567,7 +716,7 @@ async fn remove_queued_files(app: AppHandle, state: State<'_, AppState>, ids: Ve
         cur.stats.total_files = cur.files.len();
         cur.stats.total_bytes = cur.files.iter().map(|f| f.size).sum();
         let _ = app.emit("engine_event", &EngineEvent::ProgressUpdated(cur.stats.clone()));
-        cur.launch_args.destination.as_ref().map(PathBuf::from)
+        cur.destination.as_ref().map(PathBuf::from)
     };
 
     if !files_to_clean.is_empty() {
@@ -719,132 +868,29 @@ fn get_clipboard_files() -> Vec<String> {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn force_window_to_foreground(window: &tauri::WebviewWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindow, BringWindowToTop, IsIconic, SW_RESTORE, SW_SHOW,
-    };
-    use windows::Win32::Foundation::HWND;
-
-    // Foreground rights come from whoever launched or messaged us: the shell extension and
-    // the second-instance IPC client call AllowSetForegroundWindow for this process. No
-    // AttachThreadInput / synthetic Alt key: those hung WebView2 when Explorer's thread was
-    // busy and are the kind of input tampering antivirus behaviour monitors flag.
-    if let Ok(hwnd_raw) = window.hwnd() {
-        let hwnd = HWND(hwnd_raw.0 as *mut _);
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
-
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            // Topmost is not forced here: only the choice popup asks for it (set_always_on_top),
-            // so the main and compact windows can go behind other windows normally.
-        }
-    }
-}
-
-/// Logical size of the compact transfer window.
-const COMPACT_SIZE: (f64, f64) = (580.0, 190.0);
-
-#[cfg(target_os = "windows")]
-/// Opens the compact window where the choice window was, so the answer seems to turn into the
-/// transfer. Must run on the main thread so the size change is applied before measuring.
-fn place_compact_window(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
-    };
-
-    let Ok(hwnd_raw) = window.hwnd() else { return };
-    let hwnd = HWND(hwnd_raw.0 as *mut _);
-    // In physical pixels: a window that has not been shown yet reports a scale factor of 1.0, so
-    // Tauri's Logical size would come out too small on scaled displays.
-    let Some(target) = popup::target_rect(anchor, COMPACT_SIZE) else { return };
-    let (x, y) = (target.left, target.top);
-    let (client_w, client_h) = (target.right - target.left, target.bottom - target.top);
-
-    // Move first so Windows assigns the target monitor's DPI, then set the exact physical
-    // size synchronously. The second pass covers a WM_DPICHANGED resize triggered by the move.
-    for _ in 0..2 {
-        unsafe {
-            let mut outer = RECT::default();
-            let mut client = RECT::default();
-            if GetWindowRect(hwnd, &mut outer).is_err() {
-                return;
-            }
-            let _ = GetClientRect(hwnd, &mut client);
-            let frame_w = (outer.right - outer.left) - client.right;
-            let frame_h = (outer.bottom - outer.top) - client.bottom;
-
-            // The undecorated window keeps invisible resize borders around its visible frame;
-            // align the visible frame with the anchor, not the outer rect.
-            let mut visible = outer;
-            let _ = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut visible as *mut RECT as *mut _,
-                std::mem::size_of::<RECT>() as u32,
-            );
-            let (inset_left, inset_top) = (visible.left - outer.left, visible.top - outer.top);
-
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                x - inset_left,
-                y - inset_top,
-                client_w + frame_w,
-                client_h + frame_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-}
-
-/// Leaves a job for the web UI, which fetches it with `take_waiting_jobs` once it is ready.
-fn hand_job_to_ui(app: &AppHandle, state: &AppState, job: WaitingJob) {
-    state.waiting_jobs.lock().unwrap_or_else(|e| e.into_inner()).push(job);
-    let _ = app.emit("jobs_waiting", ());
-}
-
+/// Stores the language and returns the settings the web UI shares with the native windows. The
+/// first time, the other values come from the browser storage of older versions.
 #[tauri::command]
-fn take_waiting_jobs(state: State<'_, AppState>) -> Vec<WaitingJob> {
-    if state.closing.load(Ordering::SeqCst) {
-        return Vec::new(); // `shut_down` passes them to a fresh process
-    }
-    let mut waiting = state.waiting_jobs.lock().unwrap_or_else(|e| e.into_inner());
-    // Counted here already, so the jobs are never missing until the UI reports its own count.
-    state.pending_jobs.fetch_add(waiting.len(), Ordering::SeqCst);
-    std::mem::take(&mut *waiting)
-}
-
-/// The UI tells whether a job added now would have to wait.
-#[tauri::command]
-fn set_transfer_active(state: State<'_, AppState>, active: bool) {
-    let mut signal = state.transfer_signal.lock().unwrap_or_else(|e| e.into_inner());
-    if active != signal.is_some() {
-        *signal = active.then(|| signals::Signal::raise(signals::TRANSFER_ACTIVE)).flatten();
-    }
-}
-
-/// Stores the language for the choice window and returns the settings it shares with the UI.
-#[tauri::command]
-fn sync_popup_settings(
+fn sync_settings(
     language: String,
     remember: bool,
-    last_choice: Option<popup_settings::Choice>,
-) -> Result<popup_settings::PopupSettings, String> {
-    popup_settings::update(&popup_settings::path(), |s| s.sync_with_web_ui(language, remember, last_choice))
+    last_choice: Option<settings::Choice>,
+    transfer: settings::TransferSettings,
+) -> Result<settings::Settings, String> {
+    settings::update(&settings::path(), |s| s.sync_with_web_ui(language, remember, last_choice, transfer))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn set_popup_remember(remember: bool) -> Result<(), String> {
-    popup_settings::update(&popup_settings::path(), |s| s.remember = remember)
+    settings::update(&settings::path(), |s| s.remember = remember)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_transfer_settings(transfer: settings::TransferSettings) -> Result<(), String> {
+    settings::update(&settings::path(), |s| s.transfer = Some(transfer))
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -883,237 +929,53 @@ fn try_send_args_to_existing_instance(args: &[String]) -> bool {
     answer.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
 }
 
-fn trigger_native_transfer(
-    app: AppHandle,
-    state: Arc<AppState>,
-    sources: Vec<String>,
-    dest: String,
-    mode: String,
-    conflict: Option<String>,
-    on_fin: String,
-) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        #[cfg(target_os = "windows")]
-        force_window_to_foreground(&win);
-    }
-
-    let dest_buf = match validate_filesystem_path(&dest) {
-        Ok(p) if !p.is_file() => p,
-        _ => {
-            log_engine("NATIVE AUTO-START: Invalid destination path");
-            let mut cur = state.transfer_state.blocking_lock();
-            cur.status = "idle".to_string();
-            return;
-        }
-    };
-
-    let mut validated_sources = Vec::new();
-    for s in &sources {
-        let clean = clean_path_str(s);
-        if clean.is_empty() {
-            continue;
-        }
-        if let Some(stripped) = clean.strip_prefix('*') {
-            if let Ok(list_p) = validate_filesystem_path(stripped) {
-                if list_p.exists() {
-                    validated_sources.push(format!("*{}", list_p.to_string_lossy()));
-                }
-            }
-        } else if let Ok(src_p) = validate_filesystem_path(&clean) {
-            if src_p.exists() {
-                validated_sources.push(src_p.to_string_lossy().to_string());
-            }
-        }
-    }
-
-    if validated_sources.is_empty() {
-        log_engine("NATIVE AUTO-START: No valid source paths found");
-        let mut cur = state.transfer_state.blocking_lock();
-        cur.status = "idle".to_string();
-        return;
-    }
-
-    let (items, folders) = FileScanner::scan_with_folders(&validated_sources, &dest_buf)
-        .unwrap_or_else(|e| {
-            log_engine(&format!("NATIVE AUTO-START: scan failed: {}", e));
-            let _ = app.emit("engine_event", &EngineEvent::TransferFailed(e.to_string()));
-            Default::default()
-        });
-    log_engine(&format!("Scanned {} files for auto-start transfer", items.len()));
-
-    if !items.is_empty() || folders.creates_folders() {
-        let t_mode = match mode.as_str() {
-            "move" => TransferMode::Move,
-            _ => TransferMode::Copy,
-        };
-
-        let c_policy = match conflict.as_deref().unwrap_or("ask").to_lowercase().as_str() {
-            "overwrite" | "overwriteall" => ConflictPolicy::OverwriteAll,
-            "skip" | "skipall" => ConflictPolicy::SkipAll,
-            "older" | "overwriteolder" => ConflictPolicy::OverwriteOlder,
-            "rename" | "autorename" | "auto_rename" => ConflictPolicy::AutoRename,
-            _ => ConflictPolicy::AskUser,
-        };
-
-        let config = TransferConfig {
-            mode: t_mode,
-            buffer_size: 2 * 1024 * 1024,
-            direct_io: false,
-            conflict_policy: c_policy,
-            verify_mode: VerifyMode::Always,
-            hash_algorithm: HashAlgorithm::XxHash3_64,
-            preserve_timestamps: true,
-            preserve_attributes: true,
-            preserve_ads: true,
-            preserve_acl: false,
-            use_vss_for_locked: true,
-            retry_count: 3,
-            retry_timeout_secs: 30,
-            export_checksum_file: false,
-            write_checksum_to_ads: false,
-        };
-
-        let app_handle = app.clone();
-        let state_clone = Arc::clone(&state);
-        let items_clone = items.clone();
-
-        tauri::async_runtime::spawn(async move {
-            {
-                let mut cur = state_clone.transfer_state.lock().await;
-                cur.status = "transferring".to_string();
-                cur.files = items_clone.clone();
-                cur.stats.total_files = items_clone.len();
-                cur.stats.total_bytes = items_clone.iter().map(|i| i.size).sum();
-                cur.active_conflict = None;
-                cur.launch_args.destination = Some(dest_buf.to_string_lossy().to_string());
-            }
-            // Without this a retry after a failed move would run as a copy.
-            *state_clone.last_config.lock().await = Some(config.clone());
-            if let Err(e) = spawn_transfer_worker(
-                app_handle,
-                Arc::clone(&state_clone),
-                items_clone,
-                folders,
-                config,
-                on_fin,
-                Some(dest_buf),
-            ) {
-                log_engine(&format!("Native auto-start error: {}", e));
-                let mut cur = state_clone.transfer_state.lock().await;
-                cur.status = "idle".to_string();
-            }
-        });
-    } else {
-        let mut cur = state.transfer_state.blocking_lock();
-        cur.status = "idle".to_string();
-    }
-}
-
 #[cfg(target_os = "windows")]
-fn handle_received_args(app: &AppHandle, state: &Arc<AppState>) {
+fn handle_received_args(app: &AppHandle, state: &AppState) {
     if state.closing.load(Ordering::SeqCst) {
         log_engine("handle_received_args: app is closing, request deferred");
         return; // `shut_down` passes them on
     }
     let received = std::mem::take(&mut *state.received_args.lock().unwrap_or_else(|e| e.into_inner()));
     for args in received {
-        handle_forwarded_cli_args(app, state, &args);
+        let mut launch_args = parse_cli_args(&args);
+        launch_args.consume_list_files();
+        carry_out(app, state, launch_args);
     }
 }
 
-#[cfg(target_os = "windows")]
-fn handle_forwarded_cli_args(app: &AppHandle, state: &Arc<AppState>, args: &[String]) {
-    let mut launch_args = parse_cli_args(args);
-    launch_args.consume_list_files();
-    // "scanning" precedes the worker and can take a while for large folders.
-    let busy = state.is_worker_running.load(Ordering::SeqCst)
-        || state
-            .transfer_state
-            .try_lock()
-            .map(|cur| matches!(cur.status.as_str(), "scanning" | "transferring" | "paused"))
-            .unwrap_or(true);
-
-    if launch_args.chosen && launch_args.destination.is_some() && !launch_args.sources.is_empty() {
-        if let Some(win) = app.get_webview_window("main") {
-            if !busy {
-                let _ = win.unmaximize();
-                place_compact_window(&win, launch_args.popup_anchor);
-            }
-            let _ = win.show();
-            let _ = win.unminimize();
-            force_window_to_foreground(&win);
-        }
-        hand_job_to_ui(app, state, WaitingJob {
-            sources: launch_args.sources,
-            destination: launch_args.destination.unwrap(),
-            mode: launch_args.mode,
-            conflict_policy: launch_args.conflict_policy,
-        });
-    } else if launch_args.auto_start && launch_args.destination.is_some() && !launch_args.sources.is_empty() {
-        let dest = launch_args.destination.unwrap();
-        if busy {
-            log_engine("handle_forwarded_cli_args: transfer active, handing the job to the queue");
-            hand_job_to_ui(app, state, WaitingJob {
-                sources: launch_args.sources,
-                destination: dest,
-                mode: launch_args.mode,
-                conflict_policy: launch_args.conflict_policy,
+/// Does what a command line asks for: this process's own or one another process passed on. Must be
+/// called on the main thread.
+fn carry_out(app: &AppHandle, state: &AppState, args: LaunchArgs) {
+    match args.destination {
+        Some(destination) if (args.chosen || args.auto_start) && !args.sources.is_empty() => {
+            // A job that starts at once without the choice window runs with fixed settings.
+            let fixed = !args.chosen && !state.is_busy();
+            let settings = fixed.then(|| settings::TransferSettings {
+                on_finish: args.on_finish.unwrap_or_else(|| "do_nothing".to_string()),
+                ..Default::default()
             });
-            return;
-        }
-        let on_fin = launch_args.on_finish.unwrap_or_else(|| "do_nothing".to_string());
-        trigger_native_transfer(
-            app.clone(),
-            Arc::clone(state),
-            launch_args.sources,
-            dest,
-            launch_args.mode,
-            launch_args.conflict_policy,
-            on_fin,
-        );
-    } else if !launch_args.sources.is_empty() {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.unminimize();
-            force_window_to_foreground(&win);
-
-            #[derive(serde::Serialize, Clone)]
-            struct ForwardedPayload {
-                sources: Vec<String>,
-                destination: Option<String>,
-                auto_start: bool,
-                mode: String,
-            }
-            let payload = ForwardedPayload {
-                sources: launch_args.sources.clone(),
-                destination: launch_args.destination.clone(),
-                auto_start: launch_args.auto_start,
-                mode: launch_args.mode.clone(),
+            let job = jobs::Job {
+                sources: args.sources,
+                destination,
+                mode: args.mode,
+                conflict_policy: args.conflict_policy,
+                settings,
             };
-            let _ = win.emit("cli_args_forwarded", payload);
+            jobs::add(app, state, job, args.popup_anchor);
         }
-    } else {
-        log_engine("handle_forwarded_cli_args: restoring and focusing main window UI");
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.set_always_on_top(false);
-            let _ = win.center();
-            let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                width: 960.0,
-                height: 640.0,
-            }));
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-            force_window_to_foreground(&win);
-            let _ = win.emit("restore_main_ui", ());
+        destination => {
+            if !args.sources.is_empty() {
+                let staged = StagedSources { sources: args.sources, destination };
+                *state.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
+                let _ = app.emit("sources_staged", ());
+            }
+            screens::show_details(app, state, None);
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-fn start_ipc_pipe_server(app: AppHandle, state: Arc<AppState>) {
+fn start_ipc_pipe_server(app: AppHandle, state: AppState) {
     tauri::async_runtime::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -1193,7 +1055,7 @@ fn start_ipc_pipe_server(app: AppHandle, state: Arc<AppState>) {
                     // The sender hangs up when it has read the answer; exiting earlier could lose it.
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), server.read(&mut chunk)).await;
                     drop(accepts);
-                    let (app_clone, state_clone) = (app.clone(), Arc::clone(&state));
+                    let (app_clone, state_clone) = (app.clone(), state.clone());
                     let _ = app.run_on_main_thread(move || handle_received_args(&app_clone, &state_clone));
                 }
             }
@@ -1201,50 +1063,11 @@ fn start_ipc_pipe_server(app: AppHandle, state: Arc<AppState>) {
     });
 }
 
-// Synchronous on purpose: successive counts must be stored in the order they were sent.
+/// The web page has drawn itself.
 #[tauri::command]
-fn set_pending_jobs(state: State<'_, AppState>, count: usize) {
-    state.pending_jobs.store(count, Ordering::SeqCst);
-}
-
-#[tauri::command]
-async fn app_ready_to_show(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
-    log_engine("app_ready_to_show invoked from frontend");
-    let (chosen, auto_start, anchor, is_silent) = {
-        let guard = state.transfer_state.lock().await;
-        let a = &guard.launch_args;
-        (a.chosen, a.auto_start, a.popup_anchor, a.is_silent)
-    };
-
-    // A --silent (background) instance stays hidden; forwarded popups/transfers show it later.
-    if is_silent {
-        log_engine("app_ready_to_show: silent mode, keeping the main window hidden");
-        return Ok(());
-    }
-
-    // Size, place and show on the main thread so the window is measured after resizing.
-    let win = window.clone();
-    window
-        .run_on_main_thread(move || {
-            if chosen {
-                #[cfg(target_os = "windows")]
-                place_compact_window(&win, anchor);
-            } else if auto_start {
-                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                    width: 580.0,
-                    height: 190.0,
-                }));
-            }
-
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-            #[cfg(target_os = "windows")]
-            force_window_to_foreground(&win);
-            signals::announce_takeover();
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+fn app_ready_to_show(app: AppHandle, state: State<'_, AppState>) {
+    log_engine("the web page is ready");
+    screens::details_are_ready(&app, &state);
 }
 
 /// Handle of the mutex that marks this process as the primary instance.
@@ -1257,14 +1080,20 @@ async fn close_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
     Ok(())
 }
 
-/// Cancels a running transfer, lets it remove its temporary file and write its history, applies
-/// a staged update and exits. Jobs that arrived too late for the UI go to a new process.
-async fn shut_down(app: AppHandle, state: AppState) {
-    if state.closing.swap(true, Ordering::SeqCst) {
-        return; // already under way
+/// Closes the app at the user's wish, whatever is still running or queued.
+pub async fn shut_down(app: AppHandle, state: AppState) {
+    let already_closing = {
+        let _jobs = state.jobs(); // see `AppState::closing`
+        state.closing.swap(true, Ordering::SeqCst)
+    };
+    if !already_closing {
+        finish_closing(app, state).await;
     }
-    // The UI drops its queue and must not start the next job once this one is canceled.
-    let _ = app.emit("app_closing", ());
+}
+
+/// Cancels a running transfer, lets it remove its temporary file and write its history, applies
+/// a staged update and exits. Jobs that arrived too late go to a new process. `closing` is set.
+pub async fn finish_closing(app: AppHandle, state: AppState) {
     state.cancel_flag.store(true, Ordering::SeqCst);
 
     // Unblock any conflict sender so waiting threads can proceed
@@ -1277,9 +1106,7 @@ async fn shut_down(app: AppHandle, state: AppState) {
     }
 
     // Hide windows immediately for instant UI feedback
-    for (_, window) in app.webview_windows() {
-        let _ = window.hide();
-    }
+    screens::hide_all(&app);
 
     // If transfer worker is active, give it up to 1s to exit coordinator,
     // clean partial file, and finalize SQLite history records
@@ -1291,8 +1118,8 @@ async fn shut_down(app: AppHandle, state: AppState) {
     // Safety fallback: ensure any remaining partial files are deleted
     cleanup_partial_transfers(&state).await;
 
-    // A request the main thread began to handle just before `closing` was set reaches
-    // `waiting_jobs` first; every later one stays in `received_args`.
+    // A request the main thread began to handle just before `closing` was set reaches `jobs`
+    // first; every later one stays in `received_args`.
     let (handled, main_thread) = tokio::sync::oneshot::channel();
     let _ = app.run_on_main_thread(move || {
         let _ = handled.send(());
@@ -1302,8 +1129,8 @@ async fn shut_down(app: AppHandle, state: AppState) {
     // Nothing is confirmed to other processes from here on, so what is collected now is complete.
     *state.accepts_requests.lock().await = false;
     let mut deferred = std::mem::take(&mut *state.received_args.lock().unwrap_or_else(|e| e.into_inner()));
-    let unfetched = std::mem::take(&mut *state.waiting_jobs.lock().unwrap_or_else(|e| e.into_inner()));
-    for job in unfetched {
+    let late = state.jobs().take_late();
+    for job in late {
         match popup::chosen_args(&job.sources, &job.destination, &job.mode, None) {
             Ok(args) => deferred.push(std::iter::once(String::new()).chain(args).collect()),
             Err(e) => log_engine(&format!("shut_down: a waiting job could not be passed on: {}", e)),
@@ -1427,12 +1254,6 @@ async fn scan_items_preview(sources: Vec<String>) -> Result<ScanPreviewResult, S
         total_bytes,
         items: scanned,
     })
-}
-
-#[tauri::command]
-async fn get_launch_args(state: State<'_, AppState>) -> Result<LaunchArgs, String> {
-    let cur = state.transfer_state.lock().await;
-    Ok(cur.launch_args.clone())
 }
 
 #[tauri::command]
@@ -1851,22 +1672,17 @@ async fn verify_file(
     })
 }
 
-#[derive(serde::Serialize, Clone, Debug)]
-pub struct StartTransferResult {
-    pub total_files: usize,
-    pub total_bytes: u64,
-    pub items: Vec<FileItem>,
-}
-
+/// Runs a transfer the engine was reserved for (`jobs::claim`). `jobs::ended` follows by itself
+/// unless this fails.
 fn spawn_transfer_worker(
     app: AppHandle,
-    state: Arc<AppState>,
+    state: AppState,
     items: Vec<FileItem>,
     folders: FolderPlan,
     config: TransferConfig,
     on_finish: String,
     destination: Option<PathBuf>,
-) -> Result<StartTransferResult, String> {
+) -> Result<(), String> {
     if state.is_worker_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Err("Aktif bir aktarım iş parçacığı zaten çalışıyor".to_string());
     }
@@ -1914,8 +1730,6 @@ fn spawn_transfer_worker(
 
     let db_for_worker = Arc::clone(&state.db);
 
-    state.pause_flag.store(false, Ordering::Relaxed);
-    state.cancel_flag.store(false, Ordering::Relaxed);
     state.skip_flag.store(false, Ordering::SeqCst);
     state.skipped_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
@@ -1925,7 +1739,7 @@ fn spawn_transfer_worker(
     let conflict_sender = Arc::clone(&state.conflict_sender);
     let transfer_state_arc = Arc::clone(&state.transfer_state);
 
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
 
     let mut coordinator = TransferCoordinator::new(
         config,
@@ -1949,120 +1763,20 @@ fn spawn_transfer_worker(
     };
     let _ = app.emit("engine_event", &init_event);
 
-    // Event forwarder and state updater
-    let app_event = app.clone();
-    let ts_for_events = Arc::clone(&transfer_state_arc);
-    let cancel_for_events = Arc::clone(&cancel_flag);
-    let worker_running_for_idle = Arc::clone(&state.is_worker_running);
-    tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
-            {
-                let mut cur = ts_for_events.lock().await;
-                match &event {
-                    EngineEvent::ConflictDetected(info) => {
-                        log_engine(&format!("Event loop: ConflictDetected for {}", info.filename));
-                        cur.active_conflict = Some(info.clone());
-                    }
-                    EngineEvent::ProgressUpdated(stats) => {
-                        cur.stats = stats.clone();
-                    }
-                    EngineEvent::FileStarted(item) => {
-                        cur.active_conflict = None;
-                        cur.stats.current_file_name = item.relative_path.to_string_lossy().to_string();
-                        cur.stats.current_file_size = item.size;
-                        if let Some(pos) = cur.files.iter_mut().find(|f| f.id == item.id) {
-                            pos.status = FileItemStatus::Copying;
-                        }
-                    }
-                    EngineEvent::FileProgress { id, transferred, .. } => {
-                        cur.stats.current_file_transferred = *transferred;
-                        if let Some(pos) = cur.files.iter_mut().find(|f| f.id == *id) {
-                            pos.bytes_transferred = *transferred;
-                            pos.status = FileItemStatus::Copying;
-                        }
-                    }
-                    EngineEvent::FileCompleted(item) => {
-                        cur.active_conflict = None;
-                        if let Some(pos) = cur.files.iter_mut().find(|f| f.id == item.id) {
-                            pos.status = FileItemStatus::Completed;
-                            pos.bytes_transferred = item.size;
-                        }
-                    }
-                    EngineEvent::FileSkipped { item, .. } => {
-                        cur.active_conflict = None;
-                        if let Some(pos) = cur.files.iter_mut().find(|f| f.id == item.id) {
-                            pos.status = FileItemStatus::Skipped;
-                        }
-                    }
-                    EngineEvent::FileFailed { item, .. } => {
-                        cur.active_conflict = None;
-                        if let Some(pos) = cur.files.iter_mut().find(|f| f.id == item.id) {
-                            pos.status = FileItemStatus::Failed;
-                        }
-                    }
-                    EngineEvent::TransferPaused => {
-                        cur.status = "paused".to_string();
-                    }
-                    EngineEvent::TransferResumed => {
-                        cur.status = "transferring".to_string();
-                    }
-                    EngineEvent::TransferCompleted(stats) => {
-                        cur.active_conflict = None;
-                        let is_canc = cancel_for_events.load(Ordering::SeqCst) || cur.status == "canceled";
-                        if !is_canc {
-                            cur.status = "completed".to_string();
-                            cur.stats = stats.clone();
-                            let _ = app_event.emit("engine_event", &event);
-                        } else {
-                            cur.status = "canceled".to_string();
-                            let _ = app_event.emit("engine_event", &EngineEvent::TransferCanceled);
-                        }
-                        continue;
-                    }
-                    EngineEvent::TransferCanceled => {
-                        cur.active_conflict = None;
-                        cur.status = "canceled".to_string();
-                        for file in cur.files.iter_mut() {
-                            if file.status == FileItemStatus::Copying || file.status == FileItemStatus::Pending {
-                                file.status = FileItemStatus::Canceled;
-                            }
-                        }
-                    }
-                    EngineEvent::TransferFailed(_) => {
-                        cur.active_conflict = None;
-                        cur.status = "failed".to_string();
-                    }
-                    _ => {}
-                }
-            }
-            let _ = app_event.emit("engine_event", &event);
-        }
-
-        // The channel closes when the coordinator is dropped, so every event of this transfer is
-        // out by now. Once the worker has also released its flag the next job may start.
-        while worker_running_for_idle.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        let _ = app_event.emit("transfer_worker_idle", ());
-    });
-
     let on_finish_action = match on_finish.as_str() {
         "shutdown" => OnFinishAction::Shutdown,
         "sleep" => OnFinishAction::Sleep,
         "hibernate" => OnFinishAction::Hibernate,
-        // "close_app" is carried out by the UI (see "on_finish_close"): it knows about queued jobs and failed files, and
-        // its close path applies staged updates.
+        // "close_app" goes through `jobs::close_when_finished`, which applies staged updates.
         _ => OnFinishAction::DoNothing,
     };
     let close_when_done = on_finish == "close_app";
-    let pending_jobs = Arc::clone(&state.pending_jobs);
-    let waiting_jobs = Arc::clone(&state.waiting_jobs);
     let last_folders = Arc::clone(&state.last_folders);
 
     let app_coord = app.clone();
-    let ts_worker = Arc::clone(&transfer_state_arc);
+    let ts_worker = transfer_state_arc;
     let worker_running_flag = Arc::clone(&state.is_worker_running);
-    let state_spawn_err = Arc::clone(&state);
+    let state_for_worker = state.clone();
     let cancel_for_worker = Arc::clone(&cancel_flag);
     let thread_spawn_res = std::thread::Builder::new()
         .name("deepnode-transfer-worker".to_string())
@@ -2118,11 +1832,7 @@ fn spawn_transfer_worker(
                         log_engine("Worker thread: cancel_flag is true, reporting canceled");
                         let mut cur = ts_worker.lock().await;
                         cur.status = "canceled".to_string();
-                        for file in cur.files.iter_mut() {
-                            if file.status == FileItemStatus::Copying || file.status == FileItemStatus::Pending {
-                                file.status = FileItemStatus::Canceled;
-                            }
-                        }
+                        cur.cancel_open_files();
                         let _ = app_coord.emit("engine_event", &EngineEvent::TransferCanceled);
                     } else {
                         match stats_result {
@@ -2148,6 +1858,7 @@ fn spawn_transfer_worker(
                                 {
                                     let mut cur = ts_worker.lock().await;
                                     cur.status = "failed".to_string();
+                                    cur.error = Some(e.to_string());
                                 }
                                 let _ = app_coord.emit("engine_event", &EngineEvent::TransferFailed(e.to_string()));
                             }
@@ -2215,13 +1926,12 @@ fn spawn_transfer_worker(
                     if current_worker_status == "completed" {
                         let has_errors = !failed_items.is_empty();
                         OnFinishExecutor::play_completion_sound(has_errors);
-                        let pending = pending_jobs.load(Ordering::SeqCst)
-                            + waiting_jobs.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        let pending = state_for_worker.jobs().waiting();
                         if pending > 0 {
                             log_engine(&format!("On-finish action deferred: {} more job(s) pending", pending));
                         } else if close_when_done {
                             if !has_errors {
-                                let _ = app_coord.emit("on_finish_close", ());
+                                jobs::close_when_finished(&app_coord, &state_for_worker);
                             }
                         } else if signals::is_raised(signals::POPUP_WORK) {
                             log_engine("On-finish action skipped: a choice window or an Explorer copy is open");
@@ -2239,15 +1949,106 @@ fn spawn_transfer_worker(
         });
 
     if let Err(e) = thread_spawn_res {
-        state_spawn_err.is_worker_running.store(false, Ordering::SeqCst);
+        state.is_worker_running.store(false, Ordering::SeqCst);
         return Err(e.to_string());
     }
+    tokio::spawn(follow_transfer(app, state, event_rx));
+    Ok(())
+}
 
-    Ok(StartTransferResult {
-        total_files,
-        total_bytes,
-        items,
-    })
+/// Keeps `transfer_state` up to date and passes the engine's events on to the web UI until the
+/// transfer is over.
+async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::UnboundedReceiver<EngineEvent>) {
+    fn replace(files: &mut [FileItem], item: &FileItem, status: FileItemStatus) {
+        // The whole item: it carries the hashes and the error message.
+        if let Some(file) = files.iter_mut().find(|f| f.id == item.id) {
+            *file = FileItem { status, ..item.clone() };
+        }
+    }
+
+    while let Some(event) = events.recv().await {
+        {
+            let mut cur = state.transfer_state.lock().await;
+            match &event {
+                EngineEvent::ConflictDetected(info) => {
+                    log_engine(&format!("Event loop: ConflictDetected for {}", info.filename));
+                    cur.active_conflict = Some(info.clone());
+                }
+                EngineEvent::ProgressUpdated(stats) => {
+                    cur.stats = stats.clone();
+                }
+                EngineEvent::FileStarted(item) => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    cur.stats.current_file_name = item.relative_path.to_string_lossy().to_string();
+                    cur.stats.current_file_size = item.size;
+                    if let Some(file) = cur.files.iter_mut().find(|f| f.id == item.id) {
+                        file.status = FileItemStatus::Copying;
+                    }
+                }
+                EngineEvent::FileProgress { id, transferred, .. } => {
+                    cur.stats.current_file_transferred = *transferred;
+                    if let Some(file) = cur.files.iter_mut().find(|f| f.id == *id) {
+                        file.bytes_transferred = *transferred;
+                        file.status = FileItemStatus::Copying;
+                    }
+                }
+                EngineEvent::FileFinalizing { .. } => cur.phase = Some(FilePhase::Writing),
+                EngineEvent::VerificationStarted(_) => cur.phase = Some(FilePhase::Verifying { percent: 0 }),
+                EngineEvent::VerificationProgress { verified, total, .. } => {
+                    let percent = (verified * 100).checked_div(*total).unwrap_or(100);
+                    cur.phase = Some(FilePhase::Verifying { percent });
+                }
+                EngineEvent::FileCompleted(item) => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    let done = FileItem { bytes_transferred: item.size, ..item.clone() };
+                    replace(&mut cur.files, &done, FileItemStatus::Completed);
+                }
+                EngineEvent::FileSkipped { item, .. } => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    replace(&mut cur.files, item, FileItemStatus::Skipped);
+                }
+                EngineEvent::FileFailed { item, .. } => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    replace(&mut cur.files, item, FileItemStatus::Failed);
+                }
+                EngineEvent::TransferCompleted(stats) => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    if state.cancel_flag.load(Ordering::SeqCst) || cur.status == "canceled" {
+                        cur.status = "canceled".to_string();
+                        let _ = app.emit("engine_event", &EngineEvent::TransferCanceled);
+                        continue;
+                    }
+                    cur.status = "completed".to_string();
+                    cur.stats = stats.clone();
+                }
+                EngineEvent::TransferCanceled => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    cur.status = "canceled".to_string();
+                    cur.cancel_open_files();
+                }
+                EngineEvent::TransferFailed(_) => {
+                    cur.active_conflict = None;
+                    cur.phase = None;
+                    cur.status = "failed".to_string();
+                }
+                _ => {}
+            }
+        }
+        let _ = app.emit("engine_event", &event);
+    }
+
+    // The channel closes when the coordinator is dropped, so every event of this transfer is out
+    // by now. Once the worker has also released its flag the next job may start.
+    while state.is_worker_running.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    jobs::ended(&app, &state).await;
 }
 
 fn path_is_same_or_within(path: &Path, root: &Path) -> bool {
@@ -2342,56 +2143,50 @@ fn register_signed_sparse_package(msix: &Path, external_dir: &Path, cer_path: &P
         .unwrap_or(false)
 }
 
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct TransferRequest {
+    pub sources: Vec<String>,
+    pub destination: String,
+    pub mode: String,
+    pub settings: settings::TransferSettings,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+}
+
+/// Starts the transfer the user has put together on the detailed screen.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn start_transfer(
     app: AppHandle,
     state: State<'_, AppState>,
-    sources: Vec<String>,
-    destination: String,
-    mode: Option<String>,
-    verify_mode: Option<String>,
-    hash_algorithm: Option<String>,
-    conflict_policy: Option<String>,
-    direct_io: Option<bool>,
-    on_finish: Option<String>,
-    exclude_paths: Option<Vec<String>>,
-) -> Result<StartTransferResult, String> {
-    {
-        let mut cur = state.transfer_state.lock().await;
-        if cur.status == "transferring" || cur.status == "paused" || cur.status == "scanning" {
-            return Err("Aktif bir aktarım zaten devam ediyor".to_string());
-        }
-        if state.is_worker_running.load(Ordering::SeqCst) {
-            return Err("Aktif bir aktarım zaten devam ediyor".to_string());
-        }
-        cur.status = "scanning".to_string();
+    request: TransferRequest,
+) -> Result<(), String> {
+    if !jobs::claim(&app, &state) {
+        return Err("Aktif bir aktarım zaten devam ediyor".to_string());
     }
+    let started = begin_transfer(&app, &state, request).await;
+    if started.is_err() {
+        state.transfer_state.lock().await.status = "idle".to_string();
+        jobs::ended(&app, &state).await;
+    }
+    started
+}
 
-    let dest_buf = match validate_filesystem_path(&destination) {
-        Ok(buf) => {
-            if buf.is_file() {
-                if let Some(parent) = buf.parent() {
-                    parent.to_path_buf()
-                } else {
-                    let mut cur = state.transfer_state.lock().await;
-                    cur.status = "idle".to_string();
-                    return Err("Hedef yol bir dosya olamaz, geçerli bir klasör olmalıdır".to_string());
-                }
-            } else {
-                buf
-            }
-        }
-        Err(e) => {
-            let mut cur = state.transfer_state.lock().await;
-            cur.status = "idle".to_string();
-            return Err(format!("Geçersiz hedef klasör yolu: {}", e));
-        }
+/// Scans the sources and starts copying. The engine has to be reserved (`jobs::claim`); when this
+/// fails, the caller has to report that and call `jobs::ended`.
+pub async fn begin_transfer(app: &AppHandle, state: &AppState, request: TransferRequest) -> Result<(), String> {
+    let TransferRequest { sources, destination, mode, settings, exclude_paths } = request;
+    state.transfer_state.lock().await.begin(&sources, &destination);
+
+    let dest_buf = match validate_filesystem_path(&clean_path_str(&destination)) {
+        Ok(buf) if buf.is_file() => match buf.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return Err("Hedef yol bir dosya olamaz, geçerli bir klasör olmalıdır".to_string()),
+        },
+        Ok(buf) => buf,
+        Err(e) => return Err(format!("Geçersiz hedef klasör yolu: {}", e)),
     };
 
     if sources.is_empty() {
-        let mut cur = state.transfer_state.lock().await;
-        cur.status = "idle".to_string();
         return Err("Kaynak dosya veya klasör belirtilmedi".to_string());
     }
 
@@ -2402,26 +2197,13 @@ async fn start_transfer(
             continue;
         }
         if let Some(stripped) = clean.strip_prefix('*') {
-            let list_path = match validate_filesystem_path(stripped) {
-                Ok(p) => p,
-                Err(e) => {
-                    let mut cur = state.transfer_state.lock().await;
-                    cur.status = "idle".to_string();
-                    return Err(format!("Geçersiz liste dosyası yolu: {}", e));
-                }
-            };
+            let list_path =
+                validate_filesystem_path(stripped).map_err(|e| format!("Geçersiz liste dosyası yolu: {}", e))?;
             if list_path.exists() {
                 validated_sources.push(format!("*{}", list_path.to_string_lossy()));
             }
         } else {
-            let src_path = match validate_filesystem_path(&clean) {
-                Ok(p) => p,
-                Err(e) => {
-                    let mut cur = state.transfer_state.lock().await;
-                    cur.status = "idle".to_string();
-                    return Err(format!("Geçersiz kaynak yolu: {}", e));
-                }
-            };
+            let src_path = validate_filesystem_path(&clean).map_err(|e| format!("Geçersiz kaynak yolu: {}", e))?;
             if src_path.exists() {
                 validated_sources.push(src_path.to_string_lossy().to_string());
             }
@@ -2429,8 +2211,6 @@ async fn start_transfer(
     }
 
     if validated_sources.is_empty() {
-        let mut cur = state.transfer_state.lock().await;
-        cur.status = "idle".to_string();
         return Err("Geçerli hiçbir kaynak dosya veya klasör bulunamadı".to_string());
     }
 
@@ -2442,22 +2222,12 @@ async fn start_transfer(
     .await
     .map_err(|e| e.to_string())?;
 
-    let (mut items, mut folders) = match scan_res {
-        Ok((items, folders)) if !items.is_empty() || folders.creates_folders() => (items, folders),
-        Ok(_) => {
-            let mut cur = state.transfer_state.lock().await;
-            cur.status = "idle".to_string();
-            return Err("No valid files found in source paths".to_string());
-        }
-        Err(e) => {
-            let mut cur = state.transfer_state.lock().await;
-            cur.status = "idle".to_string();
-            return Err(e.to_string());
-        }
-    };
+    let (mut items, mut folders) = scan_res.map_err(|e| e.to_string())?;
+    if items.is_empty() && !folders.creates_folders() {
+        return Err("No valid files found in source paths".to_string());
+    }
 
     let exclusions: Vec<PathBuf> = exclude_paths
-        .unwrap_or_default()
         .iter()
         .filter_map(|p| validate_filesystem_path(&clean_path_str(p)).ok())
         .collect();
@@ -2473,24 +2243,22 @@ async fn start_transfer(
                 .any(|excluded| path_is_same_or_within(&pair.src, excluded))
         });
         if items.is_empty() {
-            let mut cur = state.transfer_state.lock().await;
-            cur.status = "idle".to_string();
             return Err("Kuyruktaki tüm dosyalar listeden çıkarıldı".to_string());
         }
     }
 
-    let t_mode = match mode.as_deref().unwrap_or("copy") {
+    let t_mode = match mode.as_str() {
         "move" => TransferMode::Move,
         _ => TransferMode::Copy,
     };
 
-    let v_mode = match verify_mode.as_deref().unwrap_or("always") {
+    let v_mode = match settings.verify_mode.as_str() {
         "never" => VerifyMode::Never,
         "ondifference" | "difference" => VerifyMode::OnDifferenceOnly,
         _ => VerifyMode::Always,
     };
 
-    let h_algo = match hash_algorithm.as_deref().unwrap_or("xxhash3") {
+    let h_algo = match settings.hash_algorithm.as_str() {
         "xxhash128" => HashAlgorithm::XxHash3_128,
         "blake3" => HashAlgorithm::Blake3,
         "md5" => HashAlgorithm::Md5,
@@ -2499,7 +2267,7 @@ async fn start_transfer(
         _ => HashAlgorithm::XxHash3_64,
     };
 
-    let c_policy = match conflict_policy.as_deref().unwrap_or("ask").to_lowercase().as_str() {
+    let c_policy = match settings.conflict_policy.to_lowercase().as_str() {
         "overwrite" | "overwriteall" => ConflictPolicy::OverwriteAll,
         "skip" | "skipall" => ConflictPolicy::SkipAll,
         "older" | "overwriteolder" => ConflictPolicy::OverwriteOlder,
@@ -2510,7 +2278,7 @@ async fn start_transfer(
     let config = TransferConfig {
         mode: t_mode,
         buffer_size: 2 * 1024 * 1024,
-        direct_io: direct_io.unwrap_or(false),
+        direct_io: settings.direct_io,
         conflict_policy: c_policy,
         verify_mode: v_mode,
         hash_algorithm: h_algo,
@@ -2525,47 +2293,37 @@ async fn start_transfer(
         write_checksum_to_ads: false,
     };
 
+    if state.cancel_flag.load(Ordering::SeqCst) {
+        return Err("Aktarım iptal edildi".to_string()); // during the scan
+    }
+
     *state.last_config.lock().await = Some(config.clone());
-    {
-        let mut cur = state.transfer_state.lock().await;
-        cur.status = "transferring".to_string();
-        cur.files = items.clone();
-        cur.launch_args.destination = Some(dest_buf.to_string_lossy().to_string());
-        cur.stats.total_files = items.len();
-        cur.stats.total_bytes = items.iter().map(|i| i.size).sum();
-        cur.active_conflict = None;
-    }
-
-    let state_arc = Arc::new((*state).clone());
-
-    let spawn_res = spawn_transfer_worker(
-        app,
-        state_arc,
-        items,
-        folders,
-        config,
-        on_finish.unwrap_or_else(|| "do_nothing".to_string()),
-        Some(dest_buf),
-    );
-
-    if spawn_res.is_err() {
-        let mut cur = state.transfer_state.lock().await;
-        cur.status = "idle".to_string();
-    }
-
-    spawn_res
+    show_as_running(state, &items, &dest_buf).await;
+    spawn_transfer_worker(app.clone(), state.clone(), items, folders, config, settings.on_finish, Some(dest_buf))
 }
 
-#[tauri::command]
-async fn retry_failed_transfer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let mut retry_items = {
-        let failed_lock = state.last_failed_items.lock().await;
-        failed_lock.clone()
+async fn show_as_running(state: &AppState, items: &[FileItem], destination: &Path) {
+    let mut cur = state.transfer_state.lock().await;
+    let paused = state.pause_flag.load(Ordering::SeqCst); // already during the scan
+    cur.status = if paused { "paused" } else { "transferring" }.to_string();
+    cur.files = items.to_vec();
+    cur.destination = Some(destination.to_string_lossy().to_string());
+    cur.active_conflict = None;
+    cur.phase = None;
+    cur.stats = TransferStats {
+        total_files: items.len(),
+        total_bytes: items.iter().map(|i| i.size).sum(),
+        ..TransferStats::default()
     };
+    if let Some(first) = items.first() {
+        cur.stats.current_file_name = first.relative_path.to_string_lossy().to_string();
+        cur.stats.current_file_size = first.size;
+    }
+}
 
+/// Runs the files again that failed last time.
+pub async fn retry_failed(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let mut retry_items = state.last_failed_items.lock().await.clone();
     if retry_items.is_empty() {
         return Err("No failed items to retry".to_string());
     }
@@ -2577,69 +2335,43 @@ async fn retry_failed_transfer(
         item.error_message = None;
     }
 
-    let config_opt = state.last_config.lock().await.clone();
-    let config = config_opt.unwrap_or_default();
+    if !jobs::claim(app, state) {
+        return Err("Aktif bir aktarım zaten devam ediyor".to_string());
+    }
+    let config = state.last_config.lock().await.clone().unwrap_or_default();
     let folders = state.last_folders.lock().await.clone();
+    let destination = state.transfer_state.lock().await.destination.clone().map(PathBuf::from);
+    let destination = destination
+        .or_else(|| retry_items.first().and_then(|i| i.dst_path.parent().map(|p| p.to_path_buf())))
+        .unwrap_or_default();
 
-    let dest_buf = {
-        let cur = state.transfer_state.lock().await;
-        cur.launch_args.destination.as_ref().map(PathBuf::from)
-            .or_else(|| retry_items.first().and_then(|i| i.dst_path.parent().map(|p| p.to_path_buf())))
-    };
-
-    {
-        let mut cur = state.transfer_state.lock().await;
-        if cur.status == "transferring" || cur.status == "paused" || cur.status == "scanning" {
-            return Err("Aktif bir aktarım zaten devam ediyor".to_string());
-        }
-        if state.is_worker_running.load(Ordering::SeqCst) {
-            return Err("Aktif bir aktarım zaten devam ediyor".to_string());
-        }
-        cur.status = "transferring".to_string();
-        cur.files = retry_items.clone();
-        cur.stats = deepnode_core::engine::stats::TransferStats::default();
-        cur.stats.total_files = retry_items.len();
-        cur.stats.total_bytes = retry_items.iter().map(|i| i.size).sum();
-        cur.active_conflict = None;
+    show_as_running(state, &retry_items, &destination).await;
+    let on_finish = "do_nothing".to_string();
+    let started =
+        spawn_transfer_worker(app.clone(), state.clone(), retry_items, folders, config, on_finish, Some(destination));
+    if started.is_err() {
+        state.transfer_state.lock().await.status = "idle".to_string();
+        jobs::ended(app, state).await;
     }
-
-    let state_arc = Arc::new((*state).clone());
-    let res = spawn_transfer_worker(
-        app,
-        state_arc,
-        retry_items,
-        folders,
-        config,
-        "do_nothing".to_string(),
-        dest_buf,
-    );
-
-    if res.is_err() {
-        let mut cur = state.transfer_state.lock().await;
-        cur.status = "idle".to_string();
-    }
-    res?;
-    Ok(())
+    started
 }
 
 #[tauri::command]
-async fn resolve_conflict(
-    state: State<'_, AppState>,
-    action: String,
-    apply_to_all: bool,
-) -> Result<(), String> {
-    log_engine(&format!("resolve_conflict invoked: action={}, apply_to_all={}", action, apply_to_all));
-    {
-        let mut cur = state.transfer_state.lock().await;
-        cur.active_conflict = None;
+async fn retry_failed_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    retry_failed(&app, &state).await
+}
+
+pub async fn answer_conflict(state: &AppState, action: String, apply_to_all: bool) {
+    log_engine(&format!("answer_conflict: action={}, apply_to_all={}", action, apply_to_all));
+    state.transfer_state.lock().await.active_conflict = None;
+    if let Some(tx) = state.conflict_sender.lock().await.take() {
+        let _ = tx.send(ConflictResolutionChoice { action, apply_to_all });
     }
-    let mut lock = state.conflict_sender.lock().await;
-    if let Some(tx) = lock.take() {
-        let _ = tx.send(ConflictResolutionChoice {
-            action,
-            apply_to_all,
-        });
-    }
+}
+
+#[tauri::command]
+async fn resolve_conflict(state: State<'_, AppState>, action: String, apply_to_all: bool) -> Result<(), String> {
+    answer_conflict(&state, action, apply_to_all).await;
     Ok(())
 }
 
@@ -3122,7 +2854,7 @@ fn apply_pending_update_at_startup() {
     }
 }
 
-async fn run_silent_update_check_cycle(app: &AppHandle, state: &Arc<AppState>) {
+async fn run_silent_update_check_cycle(app: &AppHandle, state: &AppState) {
 
     let mut wait_count = 0;
     while state.is_worker_running.load(Ordering::SeqCst) && wait_count < 60 {
@@ -3326,7 +3058,7 @@ async fn run_silent_update_check_cycle(app: &AppHandle, state: &Arc<AppState>) {
     }));
 }
 
-async fn run_silent_update_background_service(app: AppHandle, state: Arc<AppState>) {
+async fn run_silent_update_background_service(app: AppHandle, state: AppState) {
     // Initial wait before first background check
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
 
@@ -3954,6 +3686,7 @@ fn desktop_folder() -> String {
 }
 
 fn main() {
+    taskbar::identify();
     let raw_args: Vec<String> = std::env::args().collect();
     let mut launch_args = parse_cli_args(&raw_args);
     if launch_args.is_popup && !launch_args.sources.is_empty() {
@@ -4142,128 +3875,32 @@ fn check_single_instance(raw_args: &[String]) -> bool {
         "Parsed CLI launch args: sources={:?}, dest={:?}, mode={}, auto_start={}, chosen={}",
         launch_args.sources, launch_args.destination, launch_args.mode, launch_args.auto_start, launch_args.chosen
     ));
-    // An answered job goes the same way as one that arrives later: into the UI's queue.
-    let mut waiting_jobs = Vec::new();
-    if launch_args.chosen && !launch_args.sources.is_empty() {
-        waiting_jobs.extend(launch_args.destination.take().map(|destination| WaitingJob {
-            sources: std::mem::take(&mut launch_args.sources),
-            destination,
-            mode: launch_args.mode.clone(),
-            conflict_policy: launch_args.conflict_policy.clone(),
-        }));
-    }
-
-    let initial_state = CurrentTransferState {
-        status: "idle".to_string(),
-        stats: TransferStats::default(),
-        files: Vec::new(),
-        launch_args: launch_args.clone(),
-        active_conflict: None,
-    };
-
-    let shared_state = Arc::new(AppState {
-        pause_flag: Arc::new(AtomicBool::new(false)),
-        cancel_flag: Arc::new(AtomicBool::new(false)),
-        skip_flag: Arc::new(AtomicBool::new(false)),
-        is_worker_running: Arc::new(AtomicBool::new(false)),
-        skipped_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        last_failed_items: Arc::new(Mutex::new(Vec::new())),
-        last_config: Arc::new(Mutex::new(None)),
-        last_folders: Arc::new(Mutex::new(FolderPlan::default())),
-        pending_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        waiting_jobs: Arc::new(std::sync::Mutex::new(waiting_jobs)),
-        transfer_signal: Arc::new(std::sync::Mutex::new(None)),
-        closing: Arc::new(AtomicBool::new(false)),
-        received_args: Arc::new(std::sync::Mutex::new(Vec::new())),
-        accepts_requests: Arc::new(tokio::sync::Mutex::new(true)),
-        db: Arc::new(Mutex::new(db_instance)),
-        conflict_sender: Arc::new(tokio::sync::Mutex::new(None)),
-        transfer_state: Arc::new(tokio::sync::Mutex::new(initial_state)),
-    });
-
-    let state_for_setup = Arc::clone(&shared_state);
-    let launch_args_for_setup = launch_args.clone();
+    let state = AppState::new(db_instance);
+    let state_for_setup = state.clone();
 
     log_engine("Database opened. Initializing tauri::Builder...");
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tauri::Builder::default()
-            .manage((*shared_state).clone())
+            .manage(state)
             .setup(move |app| {
                 log_engine("tauri setup hook entered!");
-                let windows = app.webview_windows();
-                log_engine(&format!("webview_windows count: {}", windows.len()));
-                for (label, win) in &windows {
-                    log_engine(&format!("window found: label={}, url={:?}", label, win.url()));
-                }
-
-                if launch_args_for_setup.is_silent {
-                    for (_label, win) in &windows {
-                        let _ = win.hide();
-                    }
-                    log_engine("Application started in silent background mode. Main window hidden.");
+                let taskbar_state = state_for_setup.clone();
+                std::thread::spawn(move || taskbar::run(taskbar_state));
+                if launch_args.is_silent {
+                    log_engine("Application started in silent background mode, without a window.");
                 } else {
-                    // The window stays hidden (visible: false) until the frontend has rendered and
-                    // calls app_ready_to_show. Showing/foregrounding it here, before WebView2 exists,
-                    // attached our input queue to Explorer's busy drop/paste thread and left the
-                    // webview uncreated (a black window) for popups launched by the shell extension.
-                    log_engine("Application started in GUI mode. Main window will be shown when the frontend is ready.");
-                }
-
-                // If auto_start is true, trigger transfer immediately in native Rust
-                if launch_args_for_setup.auto_start
-                    && launch_args_for_setup.destination.is_some()
-                    && !launch_args_for_setup.sources.is_empty()
-                {
-                    {
-                        let mut cur = state_for_setup.transfer_state.blocking_lock();
-                        cur.status = "transferring".to_string();
-                        cur.launch_args.auto_start = false;
-                    }
-
-                    let dest = launch_args_for_setup.destination.clone().unwrap();
-                    let sources = launch_args_for_setup.sources.clone();
-                    let mode = launch_args_for_setup.mode.clone();
-                    let conflict = launch_args_for_setup.conflict_policy.clone();
-                    let on_fin = launch_args_for_setup.on_finish.clone().unwrap_or_else(|| "do_nothing".to_string());
-
-                    trigger_native_transfer(
-                        app.handle().clone(),
-                        Arc::clone(&state_for_setup),
-                        sources,
-                        dest,
-                        mode,
-                        conflict,
-                        on_fin,
-                    );
-                }
-
-                if let Some(win) = app.get_webview_window("main") {
-                    if launch_args_for_setup.chosen {
-                        #[cfg(target_os = "windows")]
-                        place_compact_window(&win, launch_args_for_setup.popup_anchor);
-                    } else if launch_args_for_setup.auto_start {
-                        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                            width: 580.0,
-                            height: 190.0,
-                        }));
-                    } else {
-                        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                            width: 960.0,
-                            height: 640.0,
-                        }));
-                        let _ = win.center();
-                    }
+                    carry_out(app.handle(), &state_for_setup, launch_args);
                 }
 
                 let silent_app = app.handle().clone();
-                let silent_state = Arc::clone(&state_for_setup);
+                let silent_state = state_for_setup.clone();
                 tauri::async_runtime::spawn(async move {
                     run_silent_update_background_service(silent_app, silent_state).await;
                 });
 
                 #[cfg(target_os = "windows")]
-                start_ipc_pipe_server(app.handle().clone(), Arc::clone(&state_for_setup));
+                start_ipc_pipe_server(app.handle().clone(), state_for_setup.clone());
 
                 Ok(())
             })
@@ -4281,10 +3918,12 @@ fn check_single_instance(raw_args: &[String]) -> bool {
             })
             .invoke_handler(tauri::generate_handler![
                 app_ready_to_show,
-                set_pending_jobs,
-                take_waiting_jobs,
-                set_transfer_active,
-                sync_popup_settings,
+                get_app_state,
+                clear_queue,
+                show_compact_window,
+                take_staged_sources,
+                sync_settings,
+                set_transfer_settings,
                 set_popup_remember,
                 close_app,
                 start_transfer,
@@ -4295,8 +3934,6 @@ fn check_single_instance(raw_args: &[String]) -> bool {
                 resolve_conflict,
                 verify_file,
                 set_always_on_top,
-                set_conflict_mode,
-                toggle_compact_mode,
                 minimize_window,
                 toggle_maximize_window,
                 pick_source_files,
@@ -4304,7 +3941,6 @@ fn check_single_instance(raw_args: &[String]) -> bool {
                 pick_destination_folder,
                 resolve_destination_path,
                 scan_items_preview,
-                get_launch_args,
                 get_current_transfer_state,
                 log_js,
                 capture_sentry_message,
@@ -4335,8 +3971,10 @@ fn check_single_instance(raw_args: &[String]) -> bool {
             .build(tauri::generate_context!())
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
             .run(|_app_handle, event| {
-                if let tauri::RunEvent::ExitRequested { .. } = event {
-                    log_engine("RunEvent::ExitRequested: process exiting");
+                if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                    // The web window was given up while the native one stays. The app itself ends
+                    // through `finish_closing`.
+                    api.prevent_exit();
                 }
             });
         Ok::<(), Box<dyn std::error::Error>>(())

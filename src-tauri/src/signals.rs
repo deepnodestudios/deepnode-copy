@@ -2,6 +2,8 @@
 //! paste shows its choice window in a process of its own, next to the one that runs transfers.
 //! The object vanishes with the process holding it, so a crash never leaves a stale signal.
 
+use std::sync::Mutex;
+
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
@@ -29,6 +31,14 @@ impl Signal {
 impl Drop for Signal {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Raises or drops the signal that `holder` keeps.
+pub fn set(holder: &Mutex<Option<Signal>>, name: PCWSTR, raised: bool) {
+    let mut signal = holder.lock().unwrap_or_else(|e| e.into_inner());
+    if raised != signal.is_some() {
+        *signal = raised.then(|| Signal::raise(name)).flatten();
     }
 }
 

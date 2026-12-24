@@ -1,5 +1,4 @@
 import React, { useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   Clock,
@@ -11,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { ConflictInfo } from "../types";
-import { formatBytes } from "./CompactView";
+import { formatBytes } from "../format";
 import { Language } from "../i18n";
 
 interface ConflictModalProps {
@@ -19,7 +18,6 @@ interface ConflictModalProps {
   onResolve: (action: "overwrite" | "older" | "rename" | "skip", applyToAll: boolean) => void;
   onCancelTransfer?: () => void;
   lang: Language;
-  isCompact?: boolean;
 }
 
 export const ConflictModal: React.FC<ConflictModalProps> = ({
@@ -27,7 +25,6 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({
   onResolve,
   onCancelTransfer,
   lang,
-  isCompact = false,
 }) => {
   const [applyToAll, setApplyToAll] = useState(false);
   const conflictId = conflict?.file_id;
@@ -197,27 +194,6 @@ export const ConflictModal: React.FC<ConflictModalProps> = ({
     </>
   );
 
-  // In compact mode, the dialog fits the 580x420 window edge-to-edge without any giant black void
-  if (isCompact) {
-    return (
-      <div
-        data-tauri-drag-region="deep"
-        onMouseDown={(e) => {
-          if (
-            e.button === 0 &&
-            !(e.target as HTMLElement)?.closest('button, input, select, a, [role="button"], textarea')
-          ) {
-            getCurrentWindow().startDragging().catch(() => {});
-          }
-        }}
-        className="fixed inset-0 z-50 w-full h-full flex flex-col justify-between p-3.5 bg-[#080c16] border border-[#1e293b]/80 rounded-2xl shadow-2xl select-none font-sans text-slate-100 overflow-hidden cursor-grab active:cursor-grabbing"
-      >
-        {renderContent()}
-      </div>
-    );
-  }
-
-  // In expanded mode, show as a centered modal over the file workspace
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-150">
       <div className="bg-[#090d16] border border-slate-700/80 rounded-2xl max-w-xl w-full shadow-2xl p-6 text-slate-100 flex flex-col gap-4 font-sans select-none">

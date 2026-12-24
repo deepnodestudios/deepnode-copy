@@ -19,7 +19,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { SessionRecord, HistoryFileRecord } from "../types";
-import { formatBytes } from "./CompactView";
+import { formatBytes } from "../format";
 import { Language } from "../i18n";
 import { getFileIcon } from "./ExpandedView";
 

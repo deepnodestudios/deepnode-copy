@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "url": "index.html",
         "title": "DeepNode Copy",
         "width": 960,

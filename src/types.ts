@@ -83,53 +83,52 @@ export interface ScanPreviewResult {
   items: FileItem[];
 }
 
-export interface LaunchArgs {
+/** Files from a command line, to be listed on this screen. */
+export interface StagedSources {
   sources: string[];
-  destination?: string;
-  mode: string;
-  auto_start: boolean;
-  conflict_policy?: string;
-  on_finish?: string;
+  destination: string | null;
 }
 
-/** A job the backend holds until this window fetches it. */
-export interface WaitingJob {
-  sources: string[];
-  destination: string;
-  mode: string;
-  conflict_policy?: string | null;
+/** How transfers run. */
+export interface TransferSettings {
+  on_finish: string;
+  conflict_policy: string;
+  verify_mode: string;
+  hash_algorithm: string;
+  direct_io: boolean;
 }
 
-/** What this window shares with the native choice window. */
-export interface PopupSettings {
+/** What this window shares with the native ones. */
+export interface SharedSettings {
   language: string | null;
   remember: boolean;
   last_choice: string | null;
+  transfer: TransferSettings | null;
 }
 
-/** A queued copy or move. */
-export interface TransferJob {
-  id: number;
-  sources: string[];
-  destination: string;
-  mode: "copy" | "move";
-  conflictPolicy?: string;
+/** Jobs waiting for the running transfer. */
+export interface QueueView {
+  count: number;
+  next: string | null;
+  /** Failures in jobs of this queue that already finished. */
+  failures: number;
+}
+
+export interface AppView {
+  queue: QueueView;
+  pinned: boolean;
 }
 
 export type TransferStatus = "idle" | "scanning" | "transferring" | "paused" | "completed" | "canceled" | "failed";
 
-export interface StartTransferResult {
-  total_files: number;
-  total_bytes: number;
-  items: FileItem[];
-}
-
 export interface CurrentTransferState {
-  status: string;
+  status: TransferStatus;
   stats: TransferStats;
   files: FileItem[];
-  launch_args: LaunchArgs;
-  active_conflict?: ConflictInfo | null;
+  sources: string[];
+  destination: string | null;
+  active_conflict: ConflictInfo | null;
+  phase: FilePhase;
 }
 
 export interface SessionRecord {

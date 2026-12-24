@@ -21,25 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::log_engine;
-use crate::popup_settings::{self, Choice, PopupSettings};
+use crate::settings::{self, Choice, Settings};
 use crate::signals::{self, Signal, Takeover};
-
-mod window {
-    slint::include_modules!();
-}
-use window::ChoicePopup;
-
-/// The texts shown, taken from `src/i18n.ts` at build time.
-struct PopupStrings {
-    app_title: &'static str,
-    copy: &'static str,
-    move_: &'static str,
-    direct_io: &'static str,
-    selected_items: &'static str,
-    cancel: &'static str,
-    status_failed: &'static str,
-}
-include!(concat!(env!("OUT_DIR"), "/popup_strings.rs"));
+use crate::texts::{self, font_for, mono_font, Strings};
+use crate::ui::ChoicePopup;
 
 /// Logical size of the window, as laid out in `ui/popup.slint`.
 const POPUP_SIZE: (f64, f64) = (480.0, 220.0);
@@ -63,8 +48,8 @@ pub fn run(request: Request) {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     std::panic::set_hook(Box::new(|info| log_engine(&format!("choice window: PANIC: {info}"))));
 
-    let settings = popup_settings::load(&popup_settings::path()).unwrap_or_default();
-    let (language, strings) = texts_for(settings.language.clone().or_else(windows_language).as_deref());
+    let settings = settings::load(&settings::path()).unwrap_or_default();
+    let (language, strings) = texts::for_user(&settings);
 
     let request = Rc::new(request);
     let answer = Rc::new(Cell::new(None));
@@ -98,7 +83,7 @@ pub fn run(request: Request) {
 }
 
 /// Everything on the window that stays as it is while it is open.
-fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &PopupSettings, language: &str, strings: &PopupStrings) {
+fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &Settings, language: &str, strings: &Strings) {
     let mono = mono_font();
     let source = match request.sources.as_slice() {
         [first, rest @ ..] if !rest.is_empty() => format!("{first} (+{} {})", rest.len(), strings.selected_items),
@@ -134,9 +119,9 @@ fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &PopupSettings, 
 
 fn show(
     request: &Rc<Request>,
-    settings: &PopupSettings,
+    settings: &Settings,
     language: &'static str,
-    strings: &'static PopupStrings,
+    strings: &'static Strings,
     answer: &Rc<Cell<Option<Choice>>>,
 ) -> Result<(), slint::PlatformError> {
     use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
@@ -252,28 +237,32 @@ fn show(
     popup.hide()
 }
 
-/// Foreground rights come from the shell extension that started this process.
-fn bring_to_front(popup: &ChoicePopup) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+/// The Windows handle of a window that is on screen.
+pub fn handle_of(window: &slint::Window) -> Option<HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let handle = popup.window().with_winit_window(|window| match window.window_handle().map(|h| h.as_raw()) {
+    let handle = window.with_winit_window(|window| match window.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => Some(HWND(handle.hwnd.get() as *mut _)),
         _ => None,
     });
-    let Some(hwnd) = handle.flatten() else { return };
-    unsafe {
-        let _ = SetForegroundWindow(hwnd);
-        // Windows 11 draws the outline along its rounded corners; elsewhere the window draws it.
-        const OUTLINE: u32 = 0x0040_4040;
-        let drawn = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &OUTLINE as *const u32 as *const _, 4);
-        popup.set_own_outline(drawn.is_err());
-    }
+    handle.flatten()
 }
 
-fn store(change: impl FnOnce(&mut PopupSettings)) {
-    if let Err(e) = popup_settings::update(&popup_settings::path(), change) {
-        log_engine(&format!("popup.json could not be written: {e}"));
+/// Lets Windows 11 draw an outline (0xBBGGRR) along its rounded corners. False where it cannot.
+pub fn draw_outline(hwnd: HWND, color: u32) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color as *const u32 as *const _, 4) }.is_ok()
+}
+
+/// Foreground rights come from the shell extension that started this process.
+fn bring_to_front(popup: &ChoicePopup) {
+    let Some(hwnd) = handle_of(popup.window()) else { return };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    popup.set_own_outline(!draw_outline(hwnd, 0x0040_4040));
+}
+
+fn store(change: impl FnOnce(&mut Settings)) {
+    if let Err(e) = settings::update(&settings::path(), change) {
+        log_engine(&format!("settings.json could not be written: {e}"));
     }
 }
 
@@ -394,13 +383,13 @@ fn message_box(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(None, &text, &title, style | MB_TOPMOST | MB_SETFOREGROUND) }
 }
 
-fn show_error(strings: &PopupStrings, reason: &str) {
+pub fn show_error(strings: &Strings, reason: &str) {
     message_box(&format!("{}: {reason}", strings.status_failed), MB_OK | MB_ICONERROR);
 }
 
 /// Reports a failure while the window stays usable. On a thread of its own, because a message
 /// box would run a second event loop inside the window callback that opened it.
-fn show_error_beside_window(strings: &'static PopupStrings, reason: String) {
+fn show_error_beside_window(strings: &'static Strings, reason: String) {
     std::thread::spawn(move || show_error(strings, &reason));
 }
 
@@ -418,64 +407,6 @@ fn ask_with_message_box(request: &Request, language: &str) -> Option<Choice> {
         IDNO => Some(Choice::Explorer),
         _ => None,
     }
-}
-
-/// Latin texts use `latin`; the scripts below need a font that has them. The automatic fallback
-/// picks a Japanese font for every Chinese character and leaves out the simplified ones.
-fn font_for<'a>(text: &str, language: &str, latin: &'a str) -> &'a str {
-    let has = |range: std::ops::RangeInclusive<char>| text.chars().any(|c| range.contains(&c));
-    if has('\u{3040}'..='\u{30ff}') {
-        "Yu Gothic UI"
-    } else if has('\u{ac00}'..='\u{d7af}') {
-        "Malgun Gothic"
-    } else if has('\u{3400}'..='\u{9fff}') {
-        match language {
-            "ja" => "Yu Gothic UI",
-            "zh-TW" => "Microsoft JhengHei UI",
-            _ => "Microsoft YaHei UI",
-        }
-    } else if has('\u{0900}'..='\u{097f}') {
-        "Nirmala UI"
-    } else {
-        latin
-    }
-}
-
-/// Cascadia Code comes with Windows 11, Consolas with every Windows.
-fn mono_font() -> &'static str {
-    let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default();
-    if windows.join(r"Fonts\CascadiaCode.ttf").exists() {
-        "Cascadia Code"
-    } else {
-        "Consolas"
-    }
-}
-
-/// The user's Windows display language, such as `de-DE`.
-fn windows_language() -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
-    let (mut count, mut length) = (0u32, 0u32);
-    unsafe {
-        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, PWSTR::null(), &mut length).ok()?;
-        let mut names = vec![0u16; length as usize];
-        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, PWSTR(names.as_mut_ptr()), &mut length).ok()?;
-        names.split(|&c| c == 0).next().map(String::from_utf16_lossy)
-    }
-}
-
-/// The supported language closest to `wanted`; Turkish, the app's default, when there is none.
-fn texts_for(wanted: Option<&str>) -> (&'static str, &'static PopupStrings) {
-    let wanted = wanted.unwrap_or_default();
-    let base = wanted.split('-').next().unwrap_or_default();
-    let supported = match base {
-        "zh" if ["TW", "HK", "MO", "Hant"].iter().any(|region| wanted.contains(region)) => "zh-TW",
-        "zh" => "zh-CN",
-        other => other,
-    };
-    let find = |code: &str| LANGUAGES.iter().find(|(language, _)| *language == code);
-    let (language, strings) = find(supported).or_else(|| find("tr")).expect("Turkish is always there");
-    (language, strings)
 }
 
 /// Where a window of the given logical size goes, in physical pixels: its top-left corner at
@@ -532,34 +463,5 @@ mod tests {
         let work = RECT { left: 0, top: 0, right: 500, bottom: 200 };
         let r = fit(work, POINT { x: 100, y: 100 }, (600, 275));
         assert_eq!((r.left, r.top), (0, 0));
-    }
-
-    #[test]
-    fn windows_language_maps_to_a_supported_one() {
-        let language = |wanted| texts_for(wanted).0;
-        assert_eq!(language(Some("de-DE")), "de");
-        assert_eq!(language(Some("en")), "en");
-        assert_eq!(language(Some("zh-Hant-HK")), "zh-TW");
-        assert_eq!(language(Some("zh-CN")), "zh-CN");
-        assert_eq!(language(Some("fi-FI")), "tr");
-        assert_eq!(language(None), "tr");
-    }
-
-    #[test]
-    fn texts_come_from_the_web_translations() {
-        assert_eq!(LANGUAGES.len(), 20);
-        let (_, turkish) = texts_for(Some("tr"));
-        assert_eq!((turkish.copy, turkish.cancel), ("Kopyala", "İptal Et"));
-        assert!(LANGUAGES.iter().all(|(_, s)| !s.app_title.is_empty() && !s.status_failed.is_empty()));
-    }
-
-    #[test]
-    fn chinese_text_gets_a_font_that_has_it() {
-        assert_eq!(font_for(r"D:\Belgeler\ığüş.txt", "tr", "Consolas"), "Consolas");
-        assert_eq!(font_for(r"D:\报告.txt", "tr", "Consolas"), "Microsoft YaHei UI");
-        assert_eq!(font_for("複製", "zh-TW", "Consolas"), "Microsoft JhengHei UI");
-        assert_eq!(font_for("コピー先", "zh-CN", "Consolas"), "Yu Gothic UI");
-        assert_eq!(font_for("복사", "ko", "Consolas"), "Malgun Gothic");
-        assert_eq!(font_for("कॉपी", "hi", "Consolas"), "Nirmala UI");
     }
 }

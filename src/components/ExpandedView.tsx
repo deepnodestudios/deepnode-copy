@@ -40,7 +40,7 @@ import {
   TransferStatus,
   ScanPreviewResult,
 } from "../types";
-import { formatBytes, formatEta } from "./CompactView";
+import { formatBytes, formatEta } from "../format";
 import { translations, Language, supportedLanguages } from "../i18n";
 import { SpeedChart } from "./SpeedChart";
 import { HistoryView } from "./HistoryView";

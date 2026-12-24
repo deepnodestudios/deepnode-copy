@@ -1,29 +1,7 @@
 // The copy/paste choice window. Its look follows the web version it replaced; positions are logical
 // pixels in the fixed 480 x 220 window and are mirrored for right-to-left languages by `Dir`.
-// Icon outlines: lucide (ISC licence).
 
-global Dir {
-    in property <bool> rtl;
-    pure public function x(x: length, width: length, parent-width: length) -> length {
-        rtl ? parent-width - x - width : x
-    }
-}
-
-global Fonts {
-    in property <string> mono: "Consolas";
-}
-
-// A lucide icon: `outline` holds its paths, drawn on the usual 24 x 24 grid.
-component Icon inherits Path {
-    in property <string> outline;
-    commands: outline;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    fill: transparent;
-    stroke-width: 2px * (self.width / 24px);
-    stroke-line-cap: round;
-    stroke-line-join: round;
-}
+import { CheckBox, Dir, DragArea, Fonts, Icon } from "common.slint";
 
 component IconButton inherits FocusScope {
     in property <string> label;
@@ -146,69 +124,6 @@ component OptionRow inherits FocusScope {
         }
         changed has-hover => {
             if (self.has-hover) { root.focus(); }
-        }
-    }
-}
-
-component CheckBox inherits FocusScope {
-    in property <string> label;
-    in property <string> description;
-    in property <bool> checked;
-    callback toggled;
-
-    accessible-role: checkbox;
-    accessible-label: root.label;
-    accessible-description: root.description;
-    accessible-checkable: true;
-    accessible-checked: root.checked;
-    accessible-action-default => { root.toggled(); }
-
-    key-pressed(event) => {
-        if (event.text == Key.Return || event.text == " ") {
-            root.toggled();
-            return accept;
-        }
-        reject
-    }
-
-    Rectangle {
-        x: Dir.x(0px, self.width, root.width);
-        y: 1px;
-        width: 14px;
-        height: 14px;
-        border-radius: 3px;
-        border-width: 1px;
-        border-color: root.has-focus ? #a5b4fc : #737373;
-        background: root.checked ? #4f46e5 : #171717;
-        if root.checked: Icon {
-            width: 12px;
-            height: 12px;
-            outline: "M20 6 9 17l-5-5";
-            stroke: white;
-        }
-    }
-    Text {
-        x: Dir.x(22px, self.width, root.width);
-        y: 0px;
-        width: root.width - 22px;
-        text: root.label;
-        color: #f5f5f5;
-        font-size: 12px;
-        font-weight: 600;
-        horizontal-alignment: Dir.rtl ? right : left;
-    }
-    TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.toggled(); }
-    }
-}
-
-component DragArea inherits TouchArea {
-    callback drag;
-    mouse-cursor: move;
-    pointer-event(event) => {
-        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-            root.drag();
         }
     }
 }

@@ -3,13 +3,13 @@ use std::fmt::Write;
 fn main() {
     println!("cargo:rerun-if-changed=../dist");
     println!("cargo:rerun-if-changed=tauri.conf.json");
-    generate_popup_strings();
-    slint_build::compile("ui/popup.slint").expect("ui/popup.slint must compile");
+    generate_texts();
+    slint_build::compile("ui/windows.slint").expect("the native windows must compile");
     tauri_build::build();
 }
 
-/// Texts of the web UI's translation table that the native choice window shows as well.
-const POPUP_KEYS: [(&str, &str); 7] = [
+/// Texts of the web UI's translation table that the native windows show as well.
+const TEXT_KEYS: [(&str, &str); 15] = [
     ("app_title", "appTitle"),
     ("copy", "copy"),
     ("move_", "move"),
@@ -17,10 +17,18 @@ const POPUP_KEYS: [(&str, &str); 7] = [
     ("selected_items", "selectedItems"),
     ("cancel", "cancel"),
     ("status_failed", "statusFailed"),
+    ("status_ready", "statusReady"),
+    ("always_on_top", "alwaysOnTop"),
+    ("close", "close"),
+    ("pause", "pause"),
+    ("resume", "resume"),
+    ("seconds", "secShort"),
+    ("minutes", "minShort"),
+    ("hours", "hourShort"),
 ];
 
 /// Reads the texts from `src/i18n.ts`, so there is a single translation table to maintain.
-fn generate_popup_strings() {
+fn generate_texts() {
     const SOURCE: &str = "../src/i18n.ts";
     println!("cargo:rerun-if-changed={SOURCE}");
     let source = std::fs::read_to_string(SOURCE).expect("src/i18n.ts is readable");
@@ -32,17 +40,17 @@ fn generate_popup_strings() {
     let table: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&without_trailing_commas(table)).expect("`translations` is JSON apart from trailing commas");
 
-    let mut out = String::from("static LANGUAGES: &[(&str, PopupStrings)] = &[\n");
+    let mut out = String::from("static LANGUAGES: &[(&str, Strings)] = &[\n");
     for (language, texts) in &table {
-        write!(out, "    ({language:?}, PopupStrings {{ ").unwrap();
-        for (field, key) in POPUP_KEYS {
+        write!(out, "    ({language:?}, Strings {{ ").unwrap();
+        for (field, key) in TEXT_KEYS {
             let text = texts[key].as_str().unwrap_or_else(|| panic!("{language}: \"{key}\" is missing"));
             write!(out, "{field}: {text:?}, ").unwrap();
         }
         out.push_str("}),\n");
     }
     out.push_str("];\n");
-    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("popup_strings.rs");
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("texts.rs");
     std::fs::write(path, out).unwrap();
 }
 
