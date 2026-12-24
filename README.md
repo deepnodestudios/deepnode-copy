@@ -1,6 +1,6 @@
 # DeepNode Copy
 
-**DeepNode Copy**, Windows işletim sistemi için geliştirilmiş, ultra hafif, donanım hızında ve güvenilir bir dosya kopyalama, taşıma ve bütünlük doğrulama yöneticisidir. Modern Rust çekirdek motoru, SIMD hash algoritmaları, asenkron Win32 Overlapped Direct I/O ve şık Tauri v2 + React arayüzü ile yüksek performanslı dosya yönetimi sunar.
+**DeepNode Copy**, Windows işletim sistemi için geliştirilmiş, ultra hafif, donanım hızında ve güvenilir bir dosya kopyalama, taşıma ve bütünlük doğrulama yöneticisidir. Modern Rust çekirdek motoru, SIMD hash algoritmaları, asenkron Win32 Overlapped Direct I/O ve hafif yerel (Rust + Slint) arayüzü ile yüksek performanslı dosya yönetimi sunar.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
 
@@ -58,7 +58,8 @@ Hedefte aynı isimli dosya olduğunda:
 ---
 
 ### 5. Arayüz (GUI) & Kullanıcı Deneyimi
-- **Seçim Penceresi**: Yapıştırınca/sürükleyince farenin yanında açılan, WebView2 kullanmayan yerel (Rust + Slint) pencere: `src-tauri/ui/popup.slint`, `src-tauri/src/popup.rs`.
+- Bütün pencereler yerel (Rust + Slint), WebView2 kullanmaz: düzenleri `src-tauri/ui/`, kodları `src-tauri/src/`.
+- **Seçim Penceresi**: Yapıştırınca/sürükleyince farenin yanında açılır: `popup.slint`, `popup.rs`.
 - **Kompakt (Mini İlerleme Barı)**: Masaüstünde az yer kaplayan ultra minimalist ilerleme penceresi.
 - **Genişletilmiş Görünüm**: Gerçek zamanlı dalga formu Hız Grafiği (Speed Chart), detaylı dosya listesi, Başarılı/Atlanan/Hatalı filtreleri.
 - **Her Zaman Üstte (Always On Top)** desteği.
@@ -67,7 +68,7 @@ Hedefte aynı isimli dosya olduğunda:
   - Uyku Modu (Sleep) / Hazırda Beklet (Hibernate)
   - Uygulamayı Kapat
   - Tamamlanma & Hata WAV Ses Bildirimleri.
-- **Çoklu Dil (i18n)**: Türkçe ve İngilizce desteği.
+- **Çoklu Dil (i18n)**: 20 dil (`src-tauri/texts.json`); ayrıntılı metinler Türkçe ve İngilizce.
 
 ---
 
@@ -82,8 +83,8 @@ DeepNode Copy/
 │   ├── deepnode-shell/         # Win11 Sparse Package, COM IExplorerCommand, Copy Handler Hook
 │   ├── deepnode-cli/           # Total Commander, Opus, CLI ve otomasyon aracı
 │   └── deepnode-gui/src-tauri/ # Tauri v2 desktop ana uygulaması
-├── src/                        # React + TypeScript + Tailwind CSS arayüzü
-├── package.json                # Vite & React yapılandırması
+├── web/                        # 0.3.7 ve öncesinin ayarlarını bir kez okuyan sayfa
+├── package.json                # Kurulum paketi için Tauri aracı
 ├── Total Commander.txt         # Total Commander buton entegrasyon ayarı
 ├── Directory Opus.txt          # Directory Opus XML komut entegrasyonu
 └── XYplorer.txt                # XYplorer script entegrasyonu
@@ -101,6 +102,5 @@ cargo run -p deepnode-cli -- verify "D:\Hedef\Dosya.mkv" --expected 7f83b1...
 
 ### GUI Geliştirme Modu:
 ```powershell
-npm run dev
-cargo tauri dev
+cargo run -p deepnode-gui
 ```

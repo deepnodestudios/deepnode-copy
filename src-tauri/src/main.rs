@@ -4,18 +4,26 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State, Window};
+use tauri::AppHandle;
 use tokio::sync::{mpsc, Mutex};
 
+mod about;
+mod clipboard;
 mod copy_window;
+mod desk;
+mod details;
 mod dialog;
+mod history_page;
 mod jobs;
 mod popup;
+mod rows;
 mod screens;
 mod settings;
 mod signals;
 mod taskbar;
 mod texts;
+mod ui_thread;
+mod without_windows;
 /// The native windows, laid out in `ui/*.slint`.
 mod ui {
     slint::include_modules!();
@@ -30,7 +38,6 @@ use deepnode_core::engine::on_finish::{OnFinishAction, OnFinishExecutor};
 use deepnode_core::engine::scanner::{FileScanner, FolderPlan};
 use deepnode_core::engine::stats::TransferStats;
 use deepnode_core::hash::hasher::HashAlgorithm;
-use deepnode_core::hash::verifier::HashVerifier;
 use deepnode_core::{
     clean_path_str, is_deepnode_temp_list, resolve_star_path, sanitize_path,
     validate_filesystem_path, StarPathResolution,
@@ -83,24 +90,25 @@ impl LaunchArgs {
     }
 }
 
-/// Files the detailed screen should list, from a command line without a complete job.
-#[derive(serde::Serialize, Clone, Debug)]
+/// Files the detailed window should list, from a command line without a complete job.
+#[derive(Clone, Debug)]
 pub struct StagedSources {
-    sources: Vec<String>,
-    destination: Option<String>,
+    pub sources: Vec<String>,
+    pub destination: Option<String>,
 }
 
 /// What the engine does with the current file once its bytes are copied.
-#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase", tag = "kind")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilePhase {
     Writing,
     Verifying { percent: u64 },
 }
 
 /// The running transfer, or the last one.
-#[derive(serde::Serialize, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CurrentTransferState {
+    /// Counts the transfers of this process; 0 before the first one.
+    pub number: u64,
     /// "idle", "scanning", "transferring", "paused", "completed", "canceled" or "failed"
     pub status: String,
     pub stats: TransferStats,
@@ -110,7 +118,6 @@ pub struct CurrentTransferState {
     pub active_conflict: Option<ConflictInfo>,
     pub phase: Option<FilePhase>,
     /// Why it stopped, until the user has been told.
-    #[serde(skip)]
     pub error: Option<String>,
 }
 
@@ -118,6 +125,7 @@ impl CurrentTransferState {
     /// A new transfer: nothing of the last one stays visible.
     pub fn begin(&mut self, sources: &[String], destination: &str) {
         *self = Self {
+            number: self.number + 1,
             status: "scanning".to_string(),
             sources: sources.to_vec(),
             destination: Some(destination.to_string()),
@@ -138,13 +146,6 @@ impl CurrentTransferState {
     }
 }
 
-/// What the web UI shows besides the transfer itself.
-#[derive(serde::Serialize, Clone, Debug)]
-pub struct AppView {
-    queue: jobs::QueueView,
-    pinned: bool,
-}
-
 #[derive(Clone)]
 pub struct AppState {
     pub pause_flag: Arc<AtomicBool>,
@@ -161,8 +162,8 @@ pub struct AppState {
     pub last_folders: Arc<Mutex<FolderPlan>>,
     jobs: Arc<std::sync::Mutex<jobs::Jobs>>,
     staged: Arc<std::sync::Mutex<Option<StagedSources>>>,
-    screens: Arc<std::sync::Mutex<screens::Screens>>,
-    creating_details: Arc<tokio::sync::Mutex<()>>,
+    screen: Arc<std::sync::Mutex<screens::Screen>>,
+    carrying_over: Arc<tokio::sync::Mutex<()>>,
     /// "Always on top".
     pinned: Arc<AtomicBool>,
     /// Raised while a new job would have to queue, for choice windows open in other processes.
@@ -196,8 +197,8 @@ impl AppState {
             last_folders: Default::default(),
             jobs: Default::default(),
             staged: Default::default(),
-            screens: Default::default(),
-            creating_details: Default::default(),
+            screen: Default::default(),
+            carrying_over: Default::default(),
             pinned: Default::default(),
             transfer_signal: Default::default(),
             closing: Default::default(),
@@ -213,16 +214,25 @@ impl AppState {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn screens(&self) -> std::sync::MutexGuard<'_, screens::Screens> {
-        self.screens.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn screen(&self) -> screens::Screen {
+        *self.screen.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn screen(&self) -> screens::Screen {
-        self.screens().current()
+    /// Returns the one before.
+    pub fn set_screen(&self, screen: screens::Screen) -> screens::Screen {
+        std::mem::replace(&mut *self.screen.lock().unwrap_or_else(|e| e.into_inner()), screen)
+    }
+
+    pub fn take_staged(&self) -> Option<StagedSources> {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub fn is_pinned(&self) -> bool {
         self.pinned.load(Ordering::SeqCst)
+    }
+
+    pub fn set_pinned(&self, pinned: bool) {
+        self.pinned.store(pinned, Ordering::SeqCst);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -242,10 +252,6 @@ impl AppState {
 
     pub fn release_transfer(&self) {
         self.busy.store(false, Ordering::SeqCst);
-    }
-
-    pub fn view(&self) -> AppView {
-        AppView { queue: self.jobs().view(), pinned: self.is_pinned() }
     }
 }
 
@@ -497,48 +503,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
     }
 }
 
-#[tauri::command]
-fn set_always_on_top(app: AppHandle, state: State<'_, AppState>, always_on_top: bool) {
-    screens::set_pinned(&app, &state, always_on_top);
-}
-
-/// From the detailed screen back to the small window.
-#[tauri::command]
-fn show_compact_window(app: AppHandle, state: State<'_, AppState>) {
-    screens::shrink_details(&app, &state);
-}
-
-#[tauri::command]
-fn get_app_state(state: State<'_, AppState>) -> AppView {
-    state.view()
-}
-
-#[tauri::command]
-fn clear_queue(app: AppHandle, state: State<'_, AppState>) {
-    jobs::clear(&app, &state);
-}
-
-/// Files from a command line that the detailed screen has not listed yet.
-#[tauri::command]
-fn take_staged_sources(state: State<'_, AppState>) -> Option<StagedSources> {
-    state.staged.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
-#[tauri::command]
-async fn minimize_window(window: Window) -> Result<(), String> {
-    window.minimize().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn toggle_maximize_window(window: Window) -> Result<(), String> {
-    if window.is_maximized().map_err(|e| e.to_string())? {
-        window.unmaximize().map_err(|e| e.to_string())
-    } else {
-        window.maximize().map_err(|e| e.to_string())
-    }
-}
-
-async fn set_paused(app: &AppHandle, state: &AppState, paused: bool) {
+async fn set_paused(state: &AppState, paused: bool) {
     let mut transfer = state.transfer_state.lock().await;
     if !transfer.is_active() {
         return;
@@ -547,26 +512,12 @@ async fn set_paused(app: &AppHandle, state: &AppState, paused: bool) {
     // During the scan the flag alone waits for the first file.
     if transfer.status != "scanning" {
         transfer.status = if paused { "paused" } else { "transferring" }.to_string();
-        let event = if paused { EngineEvent::TransferPaused } else { EngineEvent::TransferResumed };
-        let _ = app.emit("engine_event", &event);
     }
 }
 
-pub async fn toggle_pause(app: &AppHandle, state: &AppState) {
+pub async fn toggle_pause(state: &AppState) {
     let paused = state.pause_flag.load(Ordering::SeqCst);
-    set_paused(app, state, !paused).await;
-}
-
-#[tauri::command]
-async fn pause_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    set_paused(&app, &state, true).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn resume_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    set_paused(&app, &state, false).await;
-    Ok(())
+    set_paused(state, !paused).await;
 }
 
 fn cleanup_partial_files_slice(_files: &[FileItem], _dest_dir: Option<&Path>) {
@@ -595,7 +546,7 @@ fn cleanup_partial_transfers_sync(state: &AppState) {
 }
 
 /// Cancels the running transfer and waits until it has wound up.
-pub async fn stop_transfer(app: &AppHandle, state: &AppState) {
+pub async fn stop_transfer(state: &AppState) {
     log_engine("stop_transfer: signaling cancel_flag and cleaning up partial files");
     state.cancel_flag.store(true, Ordering::SeqCst);
 
@@ -640,19 +591,6 @@ pub async fn stop_transfer(app: &AppHandle, state: &AppState) {
             let _ = db.finalize_active_sessions_as_canceled();
         }
     }
-
-    let _ = app.emit("engine_event", &EngineEvent::TransferCanceled);
-}
-
-#[tauri::command]
-async fn cancel_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    jobs::cancel(&app, &state).await;
-    Ok(())
-}
-
-#[tauri::command]
-async fn start_dragging(window: Window) -> Result<(), String> {
-    window.start_dragging().map_err(|e| e.to_string())
 }
 
 pub fn skip_current(state: &AppState) {
@@ -660,14 +598,9 @@ pub fn skip_current(state: &AppState) {
     state.skip_flag.store(true, Ordering::SeqCst);
 }
 
-#[tauri::command]
-fn skip_current_file(state: State<'_, AppState>) {
-    skip_current(&state);
-}
-
-#[tauri::command]
-async fn skip_files_by_id(app: AppHandle, state: State<'_, AppState>, ids: Vec<u64>) -> Result<(), String> {
-    log_engine(&format!("skip_files_by_id invoked for {:?}", ids));
+/// Skips these files of the running transfer, also one that is being copied.
+pub async fn skip_files(state: &AppState, ids: Vec<u64>) {
+    log_engine(&format!("skipping files {:?}", ids));
     {
         let mut lock = state.skipped_ids.lock().unwrap_or_else(|e| e.into_inner());
         for id in &ids {
@@ -682,20 +615,15 @@ async fn skip_files_by_id(app: AppHandle, state: State<'_, AppState>, ids: Vec<u
                     state.skip_flag.store(true, Ordering::SeqCst);
                 } else if file.status == FileItemStatus::Pending {
                     file.status = FileItemStatus::Skipped;
-                    let _ = app.emit("engine_event", &EngineEvent::FileSkipped {
-                        item: file.clone(),
-                        reason: "Skipped by user".to_string(),
-                    });
                 }
             }
         }
     }
-    Ok(())
 }
 
-#[tauri::command]
-async fn remove_queued_files(app: AppHandle, state: State<'_, AppState>, ids: Vec<u64>) -> Result<(), String> {
-    log_engine(&format!("remove_queued_files invoked for {:?}", ids));
+/// Skips these files of the running transfer and takes them off its list.
+pub async fn remove_queued_files(state: &AppState, ids: Vec<u64>) {
+    log_engine(&format!("removing files {:?}", ids));
     {
         let mut lock = state.skipped_ids.lock().unwrap_or_else(|e| e.into_inner());
         for id in &ids {
@@ -715,7 +643,6 @@ async fn remove_queued_files(app: AppHandle, state: State<'_, AppState>, ids: Ve
         cur.files.retain(|f| !ids.contains(&f.id) || f.status == FileItemStatus::Completed);
         cur.stats.total_files = cur.files.len();
         cur.stats.total_bytes = cur.files.iter().map(|f| f.size).sum();
-        let _ = app.emit("engine_event", &EngineEvent::ProgressUpdated(cur.stats.clone()));
         cur.destination.as_ref().map(PathBuf::from)
     };
 
@@ -723,16 +650,14 @@ async fn remove_queued_files(app: AppHandle, state: State<'_, AppState>, ids: Ve
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         cleanup_partial_files_slice(&files_to_clean, dest_dir.as_deref());
     }
-
-    Ok(())
 }
 
-#[tauri::command]
-fn show_in_folder(path: String) -> Result<(), String> {
+/// Opens Explorer with the file selected, or in the folder.
+pub fn show_in_folder(path: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let clean = clean_path_str(&path);
+        let clean = clean_path_str(path);
         let target_path = validate_filesystem_path(&clean)?;
         if !target_path.exists() {
             return Err(format!("Dosya veya klasör bulunamadı: {:?}", target_path));
@@ -761,12 +686,11 @@ fn show_in_folder(path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-fn open_folder(path: String) -> Result<(), String> {
+pub fn open_folder(path: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let clean = clean_path_str(&path);
+        let clean = clean_path_str(path);
         let target_path = validate_filesystem_path(&clean)?;
         if !target_path.exists() {
             return Err(format!("Klasör bulunamadı: {:?}", target_path));
@@ -856,41 +780,15 @@ fn get_clipboard_hdrop_info() -> (Vec<String>, bool) {
     (files, is_move)
 }
 
+/// What `web/settings.js` found in the browser storage of an older version.
 #[tauri::command]
-fn get_clipboard_files() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        get_clipboard_hdrop_info().0
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
-    }
-}
-
-/// Stores the language and returns the settings the web UI shares with the native windows. The
-/// first time, the other values come from the browser storage of older versions.
-#[tauri::command]
-fn sync_settings(
+fn carry_over_settings(
     language: String,
     remember: bool,
     last_choice: Option<settings::Choice>,
     transfer: settings::TransferSettings,
-) -> Result<settings::Settings, String> {
-    settings::update(&settings::path(), |s| s.sync_with_web_ui(language, remember, last_choice, transfer))
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn set_popup_remember(remember: bool) -> Result<(), String> {
-    settings::update(&settings::path(), |s| s.remember = remember)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn set_transfer_settings(transfer: settings::TransferSettings) -> Result<(), String> {
-    settings::update(&settings::path(), |s| s.transfer = Some(transfer))
+) -> Result<(), String> {
+    settings::update(&settings::path(), |s| s.carry_over(language, remember, last_choice, transfer))
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -967,7 +865,6 @@ fn carry_out(app: &AppHandle, state: &AppState, args: LaunchArgs) {
             if !args.sources.is_empty() {
                 let staged = StagedSources { sources: args.sources, destination };
                 *state.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
-                let _ = app.emit("sources_staged", ());
             }
             screens::show_details(app, state, None);
         }
@@ -1063,22 +960,8 @@ fn start_ipc_pipe_server(app: AppHandle, state: AppState) {
     });
 }
 
-/// The web page has drawn itself.
-#[tauri::command]
-fn app_ready_to_show(app: AppHandle, state: State<'_, AppState>) {
-    log_engine("the web page is ready");
-    screens::details_are_ready(&app, &state);
-}
-
 /// Handle of the mutex that marks this process as the primary instance.
 static PRIMARY_MUTEX_HANDLE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-
-#[tauri::command]
-async fn close_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    log_engine("close_app command invoked: exiting application cleanly");
-    shut_down(app, state.inner().clone()).await;
-    Ok(())
-}
 
 /// Closes the app at the user's wish, whatever is still running or queued.
 pub async fn shut_down(app: AppHandle, state: AppState) {
@@ -1106,7 +989,7 @@ pub async fn finish_closing(app: AppHandle, state: AppState) {
     }
 
     // Hide windows immediately for instant UI feedback
-    screens::hide_all(&app);
+    screens::hide_all();
 
     // If transfer worker is active, give it up to 1s to exit coordinator,
     // clean partial file, and finalize SQLite history records
@@ -1164,56 +1047,19 @@ pub async fn finish_closing(app: AppHandle, state: AppState) {
     std::process::exit(0);
 }
 
-#[tauri::command]
-async fn pick_source_files(window: Window) -> Result<Vec<String>, String> {
-    let hwnd_raw = window.hwnd().ok().map(|h| h.0 as isize);
-    tokio::task::spawn_blocking(move || dialog::pick_files(hwnd_raw))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn pick_source_folder(window: Window) -> Result<Option<String>, String> {
-    let hwnd_raw = window.hwnd().ok().map(|h| h.0 as isize);
-    tokio::task::spawn_blocking(move || dialog::pick_folder(hwnd_raw))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn pick_destination_folder(window: Window) -> Result<Option<String>, String> {
-    let hwnd_raw = window.hwnd().ok().map(|h| h.0 as isize);
-    tokio::task::spawn_blocking(move || dialog::pick_folder(hwnd_raw))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn resolve_destination_path(path: String) -> Result<String, String> {
-    let clean = clean_path_str(&path);
-    if clean.is_empty() {
-        return Ok(String::new());
+/// The folder to copy into when the user names a file of it.
+pub fn destination_folder(path: &str) -> String {
+    let clean = clean_path_str(path);
+    match Path::new(&clean).parent() {
+        Some(parent) if Path::new(&clean).is_file() => parent.to_string_lossy().to_string(),
+        _ => clean,
     }
-    let p = std::path::Path::new(&clean);
-    if p.is_file() {
-        if let Some(parent) = p.parent() {
-            return Ok(parent.to_string_lossy().to_string());
-        }
-    }
-    Ok(clean)
 }
 
-#[derive(serde::Serialize)]
-pub struct ScanPreviewResult {
-    pub total_files: usize,
-    pub total_bytes: u64,
-    pub items: Vec<FileItem>,
-}
-
-#[tauri::command]
-async fn scan_items_preview(sources: Vec<String>) -> Result<ScanPreviewResult, String> {
+/// The files a transfer of these sources would copy. May take long on slow drives.
+pub fn find_files(sources: &[String]) -> Result<Vec<FileItem>, String> {
     let mut validated_sources = Vec::new();
-    for s in &sources {
+    for s in sources {
         let clean = clean_path_str(s);
         if clean.is_empty() {
             continue;
@@ -1231,44 +1077,9 @@ async fn scan_items_preview(sources: Vec<String>) -> Result<ScanPreviewResult, S
         }
     }
     if validated_sources.is_empty() {
-        return Ok(ScanPreviewResult {
-            total_files: 0,
-            total_bytes: 0,
-            items: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
-
-    let dummy_dest = std::env::temp_dir();
-    let scanned = tokio::task::spawn_blocking(move || {
-        FileScanner::scan(&validated_sources, &dummy_dest)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
-    let total_files = scanned.len();
-    let total_bytes = scanned.iter().map(|i| i.size).sum();
-
-    Ok(ScanPreviewResult {
-        total_files,
-        total_bytes,
-        items: scanned,
-    })
-}
-
-#[tauri::command]
-async fn get_current_transfer_state(state: State<'_, AppState>) -> Result<CurrentTransferState, String> {
-    let cur = state.transfer_state.lock().await;
-    Ok(cur.clone())
-}
-
-#[tauri::command]
-async fn log_js(msg: String) -> Result<(), String> {
-    log_engine(&format!("FRONTEND JS: {}", msg));
-    if msg.starts_with("WINDOW ERROR:") || msg.starts_with("UNHANDLED REJECTION:") {
-        sentry::capture_message(&msg, sentry::Level::Error);
-    }
-    Ok(())
+    FileScanner::scan(&validated_sources, &std::env::temp_dir()).map_err(|e| e.to_string())
 }
 
 /// Sends queued Sentry events before the process exits. `std::process::exit` skips the guard's
@@ -1278,19 +1089,6 @@ fn flush_telemetry() {
         let flushed = client.flush(Some(std::time::Duration::from_secs(2)));
         log_engine(&format!("flush_telemetry: Sentry queue flushed={}", flushed));
     }
-}
-
-#[tauri::command]
-async fn capture_sentry_message(msg: String, level: Option<String>) -> Result<(), String> {
-    log_engine(&format!("capture_sentry_message: {}", msg));
-    let s_level = match level.as_deref() {
-        Some("warning") => sentry::Level::Warning,
-        Some("info") => sentry::Level::Info,
-        Some("fatal") => sentry::Level::Fatal,
-        _ => sentry::Level::Error,
-    };
-    sentry::capture_message(&msg, s_level);
-    Ok(())
 }
 
 fn run_reg(args: &[&str]) -> Result<(), String> {
@@ -1315,33 +1113,18 @@ fn get_context_menu_exe_path() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("Yürütülebilir dosya yolu alınamadı: {}", e))
 }
 
-#[tauri::command]
-async fn is_shell_context_menu_registered() -> Result<bool, String> {
-    tokio::task::spawn_blocking(|| {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let output = std::process::Command::new("reg")
-            .args(["query", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeCopy"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match output {
-            Ok(out) => Ok(out.status.success()),
-            Err(_) => Ok(false),
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+/// Whether Explorer's context menu has our entries.
+pub fn is_shell_context_menu_registered() -> bool {
+    run_reg(&["query", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeCopy"]).is_ok()
 }
 
-#[tauri::command]
-async fn register_shell_context_menu(_app: AppHandle, lang: Option<String>) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        let exe = get_context_menu_exe_path()?;
+/// Takes a few seconds. Returns what to tell the user.
+pub fn register_shell_context_menu(lang: &str) -> Result<String, String> {
+    let exe = get_context_menu_exe_path()?;
     let exe_str = exe.to_string_lossy().to_string();
     let exe_icon = format!("\"{}\",0", exe_str);
 
-    let l = lang.as_deref().unwrap_or("tr");
-    let (copy_title, move_title, paste_title, success_msg) = match l {
+    let (copy_title, move_title, paste_title, success_msg) = match lang {
         "tr" => (
             "DeepNode Copy ile Kopyala",
             "DeepNode Copy ile Taşı",
@@ -1527,149 +1310,50 @@ async fn register_shell_context_menu(_app: AppHandle, lang: Option<String>) -> R
         }
     }
 
-        Ok(success_msg.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    Ok(success_msg.to_string())
 }
 
-#[tauri::command]
-async fn unregister_shell_context_menu(lang: Option<String>) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+/// Takes a few seconds. Returns what to tell the user.
+pub fn unregister_shell_context_menu(lang: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeCopy", "/f"]);
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeMove", "/f"]);
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Directory\\shell\\DeepNodeCopy", "/f"]);
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Directory\\shell\\DeepNodeMove", "/f"]);
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Directory\\Background\\shell\\DeepNodeCopy", "/f"]);
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Drive\\shell\\DeepNodeCopy", "/f"]);
-        let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Drive\\shell\\DeepNodeMove", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeCopy", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeMove", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Directory\\shell\\DeepNodeCopy", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Directory\\shell\\DeepNodeMove", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Directory\\Background\\shell\\DeepNodeCopy", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Drive\\shell\\DeepNodeCopy", "/f"]);
+    let _ = run_reg(&["delete", "HKCU\\Software\\Classes\\Drive\\shell\\DeepNodeMove", "/f"]);
 
-        for target in &["*", "Directory", "Folder", "Drive", "lnkfile"] {
-            let _ = run_reg(&["delete", &format!("HKCU\\Software\\Classes\\{}\\shellex\\DragDropHandlers\\DeepNodeCopy", target), "/f"]);
-        }
-        for target in &["Directory", "Folder"] {
-            let _ = run_reg(&["delete", &format!("HKCU\\Software\\Classes\\{}\\shellex\\CopyHookHandlers\\DeepNodeCopy", target), "/f"]);
-        }
-        for target in &["Directory", "Folder", "Directory\\Background", "Drive"] {
-            let _ = run_reg(&["delete", &format!("HKCU\\Software\\Classes\\{}\\shellex\\DropHandler\\DeepNodeCopy", target), "/f"]);
-        }
-        let _ = run_reg(&["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "DeepNode Copy", "/f"]);
-
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-AppxPackage -Name '*DeepNode*' | Remove-AppxPackage -ErrorAction SilentlyContinue",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-
-        let l = lang.as_deref().unwrap_or("tr");
-        let msg = match l {
-            "tr" => "Windows sağ tık menü entegrasyonu başarıyla kaldırıldı.",
-            "de" => "Windows-Kontextmenü erfolgreich entfernt.",
-            "es" => "Integración del menú contextual de Windows eliminada con éxito.",
-            "fr" => "Intégration du menu contextuel Windows supprimée avec succès.",
-            _ => "Windows context menu integration successfully removed.",
-        };
-        Ok(msg.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct VerifyResult {
-    pub success: bool,
-    pub src_hash: String,
-    pub dst_hash: Option<String>,
-    pub algorithm: String,
-    pub calculated: String,
-    pub matches: Option<bool>,
-}
-
-#[tauri::command]
-async fn verify_file(
-    file_path: Option<String>,
-    src: Option<String>,
-    dst: Option<String>,
-    expected: Option<String>,
-    algo: Option<String>,
-    algorithm: Option<String>,
-) -> Result<VerifyResult, String> {
-    let target = file_path
-        .or(src)
-        .ok_or_else(|| "Doğrulanacak dosya yolu belirtilmedi".to_string())?;
-    let target_path = validate_filesystem_path(&target)?;
-    if !target_path.exists() {
-        return Err(format!("Dosya bulunamadı: {:?}", target_path));
+    for target in &["*", "Directory", "Folder", "Drive", "lnkfile"] {
+        let _ = run_reg(&["delete", &format!("HKCU\\Software\\Classes\\{}\\shellex\\DragDropHandlers\\DeepNodeCopy", target), "/f"]);
     }
-    if !target_path.is_file() {
-        return Err(format!("Belirtilen yol bir dosya değil: {:?}", target_path));
+    for target in &["Directory", "Folder"] {
+        let _ = run_reg(&["delete", &format!("HKCU\\Software\\Classes\\{}\\shellex\\CopyHookHandlers\\DeepNodeCopy", target), "/f"]);
     }
+    for target in &["Directory", "Folder", "Directory\\Background", "Drive"] {
+        let _ = run_reg(&["delete", &format!("HKCU\\Software\\Classes\\{}\\shellex\\DropHandler\\DeepNodeCopy", target), "/f"]);
+    }
+    let _ = run_reg(&["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "DeepNode Copy", "/f"]);
 
-    let algo_choice = algo.or(algorithm);
-    let expected_clean = expected.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+    let _ = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-AppxPackage -Name '*DeepNode*' | Remove-AppxPackage -ErrorAction SilentlyContinue",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 
-    let hash_algo = match algo_choice.as_deref() {
-        Some("xxhash128") | Some("xxhash3_128") => HashAlgorithm::XxHash3_128,
-        Some("blake3") => HashAlgorithm::Blake3,
-        Some("md5") => HashAlgorithm::Md5,
-        Some("sha1") => HashAlgorithm::Sha1,
-        Some("sha256") => HashAlgorithm::Sha256,
-        Some("xxhash64") | Some("xxhash3_64") | Some("xxhash") => HashAlgorithm::XxHash3_64,
-        _ => {
-            if let Some(ref exp) = expected_clean {
-                match exp.len() {
-                    16 => HashAlgorithm::XxHash3_64,
-                    32 => HashAlgorithm::Md5,
-                    40 => HashAlgorithm::Sha1,
-                    64 => HashAlgorithm::Sha256,
-                    _ => HashAlgorithm::XxHash3_64,
-                }
-            } else {
-                HashAlgorithm::XxHash3_64
-            }
-        }
-    };
-
-    let (calculated, dst_hash_res, matches) = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>, Option<bool>), String> {
-        let calculated = HashVerifier::compute_file_hash(&target_path, hash_algo, false)
-            .map_err(|e| format!("Sağlama hesaplama hatası: {}", e))?;
-
-        let mut matches = None;
-        let mut dst_hash_res = None;
-
-        if let Some(ref exp) = expected_clean {
-            matches = Some(calculated.eq_ignore_ascii_case(exp));
-        } else if let Some(ref dst_val) = dst {
-            let dst_path = validate_filesystem_path(dst_val)?;
-            if dst_path.exists() && dst_path.is_file() {
-                let h = HashVerifier::compute_file_hash(&dst_path, hash_algo, true)
-                    .map_err(|e| format!("Hedef sağlama hatası: {}", e))?;
-                matches = Some(calculated.eq_ignore_ascii_case(&h));
-                dst_hash_res = Some(h);
-            }
-        }
-
-        Ok((calculated, dst_hash_res, matches))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let success = matches.unwrap_or(true);
-
-    Ok(VerifyResult {
-        success,
-        src_hash: calculated.clone(),
-        dst_hash: dst_hash_res,
-        algorithm: format!("{:?}", hash_algo),
-        calculated,
-        matches,
-    })
+    match lang {
+        "tr" => "Windows sağ tık menü entegrasyonu başarıyla kaldırıldı.",
+        "de" => "Windows-Kontextmenü erfolgreich entfernt.",
+        "es" => "Integración del menú contextual de Windows eliminada con éxito.",
+        "fr" => "Intégration du menu contextuel Windows supprimée avec succès.",
+        _ => "Windows context menu integration successfully removed.",
+    }
+    .to_string()
 }
 
 /// Runs a transfer the engine was reserved for (`jobs::claim`). `jobs::ended` follows by itself
@@ -1755,14 +1439,6 @@ fn spawn_transfer_worker(
     coordinator.set_conflict_hook(conflict_sender);
     coordinator.set_folder_plan(folders.clone());
 
-    // Initial event emission
-    let init_event = EngineEvent::TransferStarted {
-        total_files,
-        total_bytes,
-        items: items.clone(),
-    };
-    let _ = app.emit("engine_event", &init_event);
-
     let on_finish_action = match on_finish.as_str() {
         "shutdown" => OnFinishAction::Shutdown,
         "sleep" => OnFinishAction::Sleep,
@@ -1833,7 +1509,6 @@ fn spawn_transfer_worker(
                         let mut cur = ts_worker.lock().await;
                         cur.status = "canceled".to_string();
                         cur.cancel_open_files();
-                        let _ = app_coord.emit("engine_event", &EngineEvent::TransferCanceled);
                     } else {
                         match stats_result {
                             Ok(_stats) => {
@@ -1842,25 +1517,20 @@ fn spawn_transfer_worker(
                                     cur.status = "completed".to_string();
                                 } else {
                                     cur.status = "canceled".to_string();
-                                    let _ = app_coord.emit("engine_event", &EngineEvent::TransferCanceled);
                                 }
                             }
                             Err(deepnode_core::error::TransferError::Canceled) => {
                                 log_engine("coordinator returned Canceled");
                                 let mut cur = ts_worker.lock().await;
                                 cur.status = "canceled".to_string();
-                                let _ = app_coord.emit("engine_event", &EngineEvent::TransferCanceled);
                             }
                             Err(e) => {
                                 log_engine(&format!("coordinator returned error: {:?}", e));
                                 sentry::capture_message(&format!("Transfer failed: {}", e), sentry::Level::Error);
                                 tracing::error!("Transfer failed with error: {:?}", e);
-                                {
-                                    let mut cur = ts_worker.lock().await;
-                                    cur.status = "failed".to_string();
-                                    cur.error = Some(e.to_string());
-                                }
-                                let _ = app_coord.emit("engine_event", &EngineEvent::TransferFailed(e.to_string()));
+                                let mut cur = ts_worker.lock().await;
+                                cur.status = "failed".to_string();
+                                cur.error = Some(e.to_string());
                             }
                         }
                     }
@@ -1956,8 +1626,7 @@ fn spawn_transfer_worker(
     Ok(())
 }
 
-/// Keeps `transfer_state` up to date and passes the engine's events on to the web UI until the
-/// transfer is over.
+/// Keeps `transfer_state`, which the windows look at, up to date until the transfer is over.
 async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::UnboundedReceiver<EngineEvent>) {
     fn replace(files: &mut [FileItem], item: &FileItem, status: FileItemStatus) {
         // The whole item: it carries the hashes and the error message.
@@ -1967,80 +1636,76 @@ async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::Unbo
     }
 
     while let Some(event) = events.recv().await {
-        {
-            let mut cur = state.transfer_state.lock().await;
-            match &event {
-                EngineEvent::ConflictDetected(info) => {
-                    log_engine(&format!("Event loop: ConflictDetected for {}", info.filename));
-                    cur.active_conflict = Some(info.clone());
-                }
-                EngineEvent::ProgressUpdated(stats) => {
-                    cur.stats = stats.clone();
-                }
-                EngineEvent::FileStarted(item) => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    cur.stats.current_file_name = item.relative_path.to_string_lossy().to_string();
-                    cur.stats.current_file_size = item.size;
-                    if let Some(file) = cur.files.iter_mut().find(|f| f.id == item.id) {
-                        file.status = FileItemStatus::Copying;
-                    }
-                }
-                EngineEvent::FileProgress { id, transferred, .. } => {
-                    cur.stats.current_file_transferred = *transferred;
-                    if let Some(file) = cur.files.iter_mut().find(|f| f.id == *id) {
-                        file.bytes_transferred = *transferred;
-                        file.status = FileItemStatus::Copying;
-                    }
-                }
-                EngineEvent::FileFinalizing { .. } => cur.phase = Some(FilePhase::Writing),
-                EngineEvent::VerificationStarted(_) => cur.phase = Some(FilePhase::Verifying { percent: 0 }),
-                EngineEvent::VerificationProgress { verified, total, .. } => {
-                    let percent = (verified * 100).checked_div(*total).unwrap_or(100);
-                    cur.phase = Some(FilePhase::Verifying { percent });
-                }
-                EngineEvent::FileCompleted(item) => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    let done = FileItem { bytes_transferred: item.size, ..item.clone() };
-                    replace(&mut cur.files, &done, FileItemStatus::Completed);
-                }
-                EngineEvent::FileSkipped { item, .. } => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    replace(&mut cur.files, item, FileItemStatus::Skipped);
-                }
-                EngineEvent::FileFailed { item, .. } => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    replace(&mut cur.files, item, FileItemStatus::Failed);
-                }
-                EngineEvent::TransferCompleted(stats) => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    if state.cancel_flag.load(Ordering::SeqCst) || cur.status == "canceled" {
-                        cur.status = "canceled".to_string();
-                        let _ = app.emit("engine_event", &EngineEvent::TransferCanceled);
-                        continue;
-                    }
-                    cur.status = "completed".to_string();
-                    cur.stats = stats.clone();
-                }
-                EngineEvent::TransferCanceled => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    cur.status = "canceled".to_string();
-                    cur.cancel_open_files();
-                }
-                EngineEvent::TransferFailed(_) => {
-                    cur.active_conflict = None;
-                    cur.phase = None;
-                    cur.status = "failed".to_string();
-                }
-                _ => {}
+        let mut cur = state.transfer_state.lock().await;
+        match &event {
+            EngineEvent::ConflictDetected(info) => {
+                log_engine(&format!("Event loop: ConflictDetected for {}", info.filename));
+                cur.active_conflict = Some(info.clone());
             }
+            EngineEvent::ProgressUpdated(stats) => {
+                cur.stats = stats.clone();
+            }
+            EngineEvent::FileStarted(item) => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                cur.stats.current_file_name = item.relative_path.to_string_lossy().to_string();
+                cur.stats.current_file_size = item.size;
+                if let Some(file) = cur.files.iter_mut().find(|f| f.id == item.id) {
+                    file.status = FileItemStatus::Copying;
+                }
+            }
+            EngineEvent::FileProgress { id, transferred, .. } => {
+                cur.stats.current_file_transferred = *transferred;
+                if let Some(file) = cur.files.iter_mut().find(|f| f.id == *id) {
+                    file.bytes_transferred = *transferred;
+                    file.status = FileItemStatus::Copying;
+                }
+            }
+            EngineEvent::FileFinalizing { .. } => cur.phase = Some(FilePhase::Writing),
+            EngineEvent::VerificationStarted(_) => cur.phase = Some(FilePhase::Verifying { percent: 0 }),
+            EngineEvent::VerificationProgress { verified, total, .. } => {
+                let percent = (verified * 100).checked_div(*total).unwrap_or(100);
+                cur.phase = Some(FilePhase::Verifying { percent });
+            }
+            EngineEvent::FileCompleted(item) => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                let done = FileItem { bytes_transferred: item.size, ..item.clone() };
+                replace(&mut cur.files, &done, FileItemStatus::Completed);
+            }
+            EngineEvent::FileSkipped { item, .. } => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                replace(&mut cur.files, item, FileItemStatus::Skipped);
+            }
+            EngineEvent::FileFailed { item, .. } => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                replace(&mut cur.files, item, FileItemStatus::Failed);
+            }
+            EngineEvent::TransferCompleted(stats) => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                if state.cancel_flag.load(Ordering::SeqCst) || cur.status == "canceled" {
+                    cur.status = "canceled".to_string();
+                    continue;
+                }
+                cur.status = "completed".to_string();
+                cur.stats = stats.clone();
+            }
+            EngineEvent::TransferCanceled => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                cur.status = "canceled".to_string();
+                cur.cancel_open_files();
+            }
+            EngineEvent::TransferFailed(_) => {
+                cur.active_conflict = None;
+                cur.phase = None;
+                cur.status = "failed".to_string();
+            }
+            _ => {}
         }
-        let _ = app.emit("engine_event", &event);
     }
 
     // The channel closes when the coordinator is dropped, so every event of this transfer is out
@@ -2143,30 +1808,24 @@ fn register_signed_sparse_package(msix: &Path, external_dir: &Path, cer_path: &P
         .unwrap_or(false)
 }
 
-#[derive(serde::Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct TransferRequest {
     pub sources: Vec<String>,
     pub destination: String,
     pub mode: String,
     pub settings: settings::TransferSettings,
-    #[serde(default)]
-    pub exclude_paths: Vec<String>,
+    pub exclude_paths: Vec<PathBuf>,
 }
 
-/// Starts the transfer the user has put together on the detailed screen.
-#[tauri::command]
-async fn start_transfer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    request: TransferRequest,
-) -> Result<(), String> {
-    if !jobs::claim(&app, &state) {
+/// Starts the transfer the user has put together in the detailed window.
+pub async fn start_transfer(app: &AppHandle, state: &AppState, request: TransferRequest) -> Result<(), String> {
+    if !jobs::claim(state) {
         return Err("Aktif bir aktarım zaten devam ediyor".to_string());
     }
-    let started = begin_transfer(&app, &state, request).await;
+    let started = begin_transfer(app, state, request).await;
     if started.is_err() {
         state.transfer_state.lock().await.status = "idle".to_string();
-        jobs::ended(&app, &state).await;
+        jobs::ended(app, state).await;
     }
     started
 }
@@ -2229,7 +1888,7 @@ pub async fn begin_transfer(app: &AppHandle, state: &AppState, request: Transfer
 
     let exclusions: Vec<PathBuf> = exclude_paths
         .iter()
-        .filter_map(|p| validate_filesystem_path(&clean_path_str(p)).ok())
+        .filter_map(|p| validate_filesystem_path(&clean_path_str(&p.to_string_lossy())).ok())
         .collect();
     if !exclusions.is_empty() {
         items.retain(|item| {
@@ -2335,9 +1994,10 @@ pub async fn retry_failed(app: &AppHandle, state: &AppState) -> Result<(), Strin
         item.error_message = None;
     }
 
-    if !jobs::claim(app, state) {
+    if !jobs::claim(state) {
         return Err("Aktif bir aktarım zaten devam ediyor".to_string());
     }
+    state.transfer_state.lock().await.number += 1;
     let config = state.last_config.lock().await.clone().unwrap_or_default();
     let folders = state.last_folders.lock().await.clone();
     let destination = state.transfer_state.lock().await.destination.clone().map(PathBuf::from);
@@ -2356,11 +2016,6 @@ pub async fn retry_failed(app: &AppHandle, state: &AppState) -> Result<(), Strin
     started
 }
 
-#[tauri::command]
-async fn retry_failed_transfer(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    retry_failed(&app, &state).await
-}
-
 pub async fn answer_conflict(state: &AppState, action: String, apply_to_all: bool) {
     log_engine(&format!("answer_conflict: action={}, apply_to_all={}", action, apply_to_all));
     state.transfer_state.lock().await.active_conflict = None;
@@ -2369,14 +2024,8 @@ pub async fn answer_conflict(state: &AppState, action: String, apply_to_all: boo
     }
 }
 
-#[tauri::command]
-async fn resolve_conflict(state: State<'_, AppState>, action: String, apply_to_all: bool) -> Result<(), String> {
-    answer_conflict(&state, action, apply_to_all).await;
-    Ok(())
-}
-
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
+/// Opens a web or mail address in the program Windows has for it.
+pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     let lower = trimmed.to_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") && !lower.starts_with("mailto:") {
@@ -2414,20 +2063,26 @@ fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct UpdateProgressPayload {
-    pub status: String,
-    pub progress: u32,
-    pub error: Option<String>,
+/// How far the download of an update is that the user asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Download {
+    Idle,
+    /// Percent.
+    Running(u32),
+    Ready,
+    Failed(String),
+}
+static DOWNLOAD: std::sync::Mutex<Download> = std::sync::Mutex::new(Download::Idle);
+
+pub fn download_state() -> Download {
+    DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-#[tauri::command]
-fn get_app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+pub fn set_download_state(download: Download) {
+    *DOWNLOAD.lock().unwrap_or_else(|e| e.into_inner()) = download;
 }
 
-#[tauri::command]
-fn is_portable_app() -> bool {
+pub fn is_portable_app() -> bool {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             if parent.join("uninstall.exe").exists()
@@ -2522,8 +2177,7 @@ pub struct LatestReleaseInfo {
     pub assets: Vec<ReleaseAssetInfo>,
 }
 
-#[tauri::command]
-async fn check_latest_release() -> Result<LatestReleaseInfo, String> {
+pub async fn check_latest_release() -> Result<LatestReleaseInfo, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("DeepNodeCopy/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -2573,7 +2227,7 @@ async fn check_latest_release() -> Result<LatestReleaseInfo, String> {
     })
 }
 
-fn compare_semver(v1: &str, v2: &str) -> i32 {
+pub fn compare_semver(v1: &str, v2: &str) -> i32 {
     let parse = |v: &str| -> Vec<u32> {
         let clean = v.trim_start_matches('v').trim_start_matches('V');
         let base = clean.split('-').next().unwrap_or(clean);
@@ -2596,8 +2250,8 @@ fn compare_semver(v1: &str, v2: &str) -> i32 {
     0
 }
 
-#[tauri::command]
-fn get_staged_update() -> Option<serde_json::Value> {
+/// Version of an update that was downloaded in the background and waits to be applied.
+pub fn staged_update() -> Option<String> {
     let app_dir = std::env::var("APPDATA")
         .map(|a| PathBuf::from(a).join("DeepNodeCopy"))
         .ok()?;
@@ -2612,7 +2266,7 @@ fn get_staged_update() -> Option<serde_json::Value> {
     if compare_semver(target_ver, env!("CARGO_PKG_VERSION")) > 0 {
         let target_name = val.get("file_name").and_then(|v| v.as_str()).unwrap_or("pending_setup.exe");
         if update_dir.join(target_name).exists() {
-            return Some(val);
+            return Some(target_ver.to_string());
         }
     }
     None
@@ -2854,8 +2508,7 @@ fn apply_pending_update_at_startup() {
     }
 }
 
-async fn run_silent_update_check_cycle(app: &AppHandle, state: &AppState) {
-
+async fn run_silent_update_check_cycle(state: &AppState) {
     let mut wait_count = 0;
     while state.is_worker_running.load(Ordering::SeqCst) && wait_count < 60 {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -3051,36 +2704,30 @@ async fn run_silent_update_check_cycle(app: &AppHandle, state: &AppState) {
         clean_ver
     ));
 
-    let _ = app.emit("staged_update_ready", serde_json::json!({
-        "version": clean_ver,
-        "tag": latest_tag,
-        "is_setup": is_setup
-    }));
 }
 
-async fn run_silent_update_background_service(app: AppHandle, state: AppState) {
+async fn run_silent_update_background_service(state: AppState) {
     // Initial wait before first background check
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
 
     loop {
-        run_silent_update_check_cycle(&app, &state).await;
+        run_silent_update_check_cycle(&state).await;
 
         // Periodic check every 4 hours matching reference updater lifecycle
         tokio::time::sleep(std::time::Duration::from_secs(4 * 3600)).await;
     }
 }
 
-#[tauri::command]
-fn apply_staged_update_now() -> Result<(), String> {
-    log_engine("apply_staged_update_now invoked by user/frontend: applying update and exiting");
+pub fn apply_staged_update_now() -> ! {
+    log_engine("the user applies the staged update: exiting");
     #[cfg(target_os = "windows")]
     apply_silent_update_on_exit();
     flush_telemetry();
     std::process::exit(0);
 }
 
-#[tauri::command]
-async fn start_update_download(app: AppHandle, url: String) -> Result<(), String> {
+/// Downloads an update; `download_state` tells how it goes.
+pub async fn start_update_download(url: String) -> Result<(), String> {
     let parsed_url = validate_update_url(&url)?;
 
     if IS_DOWNLOADING_UPDATE.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -3123,25 +2770,11 @@ async fn start_update_download(app: AppHandle, url: String) -> Result<(), String
         let response = match res {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
-                let _ = app.emit(
-                    "update_progress",
-                    UpdateProgressPayload {
-                        status: "error".to_string(),
-                        progress: 0,
-                        error: Some(format!("HTTP {}", r.status())),
-                    },
-                );
+                set_download_state(Download::Failed(format!("HTTP {}", r.status())));
                 return;
             }
             Err(e) => {
-                let _ = app.emit(
-                    "update_progress",
-                    UpdateProgressPayload {
-                        status: "error".to_string(),
-                        progress: 0,
-                        error: Some(e.to_string()),
-                    },
-                );
+                set_download_state(Download::Failed(e.to_string()));
                 return;
             }
         };
@@ -3150,14 +2783,7 @@ async fn start_update_download(app: AppHandle, url: String) -> Result<(), String
         let mut file = match tokio::fs::File::create(&part_file).await {
             Ok(f) => f,
             Err(e) => {
-                let _ = app.emit(
-                    "update_progress",
-                    UpdateProgressPayload {
-                        status: "error".to_string(),
-                        progress: 0,
-                        error: Some(e.to_string()),
-                    },
-                );
+                set_download_state(Download::Failed(e.to_string()));
                 return;
             }
         };
@@ -3170,14 +2796,7 @@ async fn start_update_download(app: AppHandle, url: String) -> Result<(), String
             match chunk_res {
                 Ok(chunk) => {
                     if let Err(e) = file.write_all(&chunk).await {
-                        let _ = app.emit(
-                            "update_progress",
-                            UpdateProgressPayload {
-                                status: "error".to_string(),
-                                progress: 0,
-                                error: Some(e.to_string()),
-                            },
-                        );
+                        set_download_state(Download::Failed(e.to_string()));
                         let _ = tokio::fs::remove_file(&part_file).await;
                         return;
                     }
@@ -3189,26 +2808,12 @@ async fn start_update_download(app: AppHandle, url: String) -> Result<(), String
                     };
 
                     if last_emit.elapsed() >= std::time::Duration::from_millis(300) || pct == 100 {
-                        let _ = app.emit(
-                            "update_progress",
-                            UpdateProgressPayload {
-                                status: "downloading".to_string(),
-                                progress: pct,
-                                error: None,
-                            },
-                        );
+                        set_download_state(Download::Running(pct));
                         last_emit = std::time::Instant::now();
                     }
                 }
                 Err(e) => {
-                    let _ = app.emit(
-                        "update_progress",
-                        UpdateProgressPayload {
-                            status: "error".to_string(),
-                            progress: 0,
-                            error: Some(e.to_string()),
-                        },
-                    );
+                    set_download_state(Download::Failed(e.to_string()));
                     let _ = tokio::fs::remove_file(&part_file).await;
                     return;
                 }
@@ -3219,14 +2824,7 @@ async fn start_update_download(app: AppHandle, url: String) -> Result<(), String
         drop(file);
 
         if let Err(e) = std::fs::rename(&part_file, &target_file) {
-            let _ = app.emit(
-                "update_progress",
-                UpdateProgressPayload {
-                    status: "error".to_string(),
-                    progress: 0,
-                    error: Some(e.to_string()),
-                },
-            );
+            set_download_state(Download::Failed(e.to_string()));
             let _ = std::fs::remove_file(&part_file);
             return;
         }
@@ -3235,21 +2833,14 @@ async fn start_update_download(app: AppHandle, url: String) -> Result<(), String
             *lock = Some(target_file);
         }
 
-        let _ = app.emit(
-            "update_progress",
-            UpdateProgressPayload {
-                status: "ready".to_string(),
-                progress: 100,
-                error: None,
-            },
-        );
+        set_download_state(Download::Ready);
     });
 
     Ok(())
 }
 
-#[tauri::command]
-fn install_app_update() -> Result<(), String> {
+/// Starts the installer that was downloaded and ends the app.
+pub fn install_app_update() -> Result<(), String> {
     let path = {
         let lock = UPDATE_INSTALLER_PATH.lock().map_err(|e| e.to_string())?;
         lock.clone().unwrap_or_else(|| {
@@ -3404,60 +2995,31 @@ fn install_app_update() -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-async fn get_history_sessions(
-    state: State<'_, AppState>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    filter: Option<String>,
-) -> Result<Vec<deepnode_db::SessionRecord>, String> {
-    let limit = limit.unwrap_or(50).clamp(1, 1000);
-    let offset = offset.unwrap_or(0).min(1_000_000);
-    let db_guard = state.db.lock().await;
-    if let Some(ref db) = *db_guard {
-        db.get_recent_sessions(limit, offset, filter.as_deref())
-            .map_err(|e| e.to_string())
-    } else {
-        Ok(Vec::new())
+const NO_HISTORY: &str = "Veritabanı bağlantısı mevcut değil (Database unavailable)";
+
+/// The latest transfers, those that match `filter` if it is not empty.
+pub async fn history_sessions(state: &AppState, filter: &str) -> Result<Vec<deepnode_db::SessionRecord>, String> {
+    match &*state.db.lock().await {
+        Some(db) => db.get_recent_sessions(100, 0, Some(filter).filter(|f| !f.is_empty())).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
     }
 }
 
-#[tauri::command]
-async fn get_history_session_files(
-    state: State<'_, AppState>,
-    session_id: i64,
-) -> Result<Vec<deepnode_db::FileRecord>, String> {
-    let db_guard = state.db.lock().await;
-    if let Some(ref db) = *db_guard {
-        db.get_files_by_session(session_id).map_err(|e| e.to_string())
-    } else {
-        Ok(Vec::new())
+pub async fn history_files(state: &AppState, session: i64) -> Result<Vec<deepnode_db::FileRecord>, String> {
+    match &*state.db.lock().await {
+        Some(db) => db.get_files_by_session(session).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
     }
 }
 
-#[tauri::command]
-async fn delete_history_session(
-    state: State<'_, AppState>,
-    session_id: i64,
-) -> Result<(), String> {
-    let db_guard = state.db.lock().await;
-    if let Some(ref db) = *db_guard {
-        db.delete_session(session_id).map_err(|e| e.to_string())
-    } else {
-        Err("Veritabanı bağlantısı mevcut değil (Database unavailable)".to_string())
-    }
+pub async fn delete_history_session(state: &AppState, session: i64) -> Result<(), String> {
+    let db = state.db.lock().await;
+    db.as_ref().ok_or(NO_HISTORY)?.delete_session(session).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn clear_history(
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let db_guard = state.db.lock().await;
-    if let Some(ref db) = *db_guard {
-        db.clear_all_history().map_err(|e| e.to_string())
-    } else {
-        Err("Veritabanı bağlantısı mevcut değil (Database unavailable)".to_string())
-    }
+pub async fn clear_history(state: &AppState) -> Result<(), String> {
+    let db = state.db.lock().await;
+    db.as_ref().ok_or(NO_HISTORY)?.clear_all_history().map_err(|e| e.to_string())
 }
 
 fn escape_html(input: &str) -> String {
@@ -3479,12 +3041,8 @@ fn sanitize_csv_cell(input: &str) -> String {
     }
 }
 
-#[tauri::command]
-async fn export_history_session(
-    state: State<'_, AppState>,
-    session_id: i64,
-    format: String,
-) -> Result<String, String> {
+/// A report about a transfer: "csv", "checksum" or "html".
+pub async fn export_history_session(state: &AppState, session_id: i64, format: String) -> Result<String, String> {
     let db_guard = state.db.lock().await;
     let (session, files) = if let Some(ref db) = *db_guard {
         let s = db.get_session_by_id(session_id).map_err(|e| e.to_string())?
@@ -3876,104 +3434,35 @@ fn check_single_instance(raw_args: &[String]) -> bool {
         launch_args.sources, launch_args.destination, launch_args.mode, launch_args.auto_start, launch_args.chosen
     ));
     let state = AppState::new(db_instance);
-    let state_for_setup = state.clone();
 
     log_engine("Database opened. Initializing tauri::Builder...");
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tauri::Builder::default()
-            .manage(state)
             .setup(move |app| {
                 log_engine("tauri setup hook entered!");
-                let taskbar_state = state_for_setup.clone();
+                let taskbar_state = state.clone();
                 std::thread::spawn(move || taskbar::run(taskbar_state));
                 if launch_args.is_silent {
                     log_engine("Application started in silent background mode, without a window.");
                 } else {
-                    carry_out(app.handle(), &state_for_setup, launch_args);
+                    carry_out(app.handle(), &state, launch_args);
                 }
 
-                let silent_app = app.handle().clone();
-                let silent_state = state_for_setup.clone();
-                tauri::async_runtime::spawn(async move {
-                    run_silent_update_background_service(silent_app, silent_state).await;
-                });
+                tauri::async_runtime::spawn(run_silent_update_background_service(state.clone()));
 
                 #[cfg(target_os = "windows")]
-                start_ipc_pipe_server(app.handle().clone(), state_for_setup.clone());
+                start_ipc_pipe_server(app.handle().clone(), state.clone());
 
                 Ok(())
             })
-            .on_window_event(|window, event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    // Exiting right here (Alt+F4, taskbar) left the running copy's temporary
-                    // file behind in the destination folder.
-                    log_engine("CloseRequested: exiting application cleanly.");
-                    api.prevent_close();
-                    let state: State<AppState> = window.state();
-                    let state = state.inner().clone();
-                    let app = window.app_handle().clone();
-                    tauri::async_runtime::spawn(shut_down(app, state));
-                }
-            })
-            .invoke_handler(tauri::generate_handler![
-                app_ready_to_show,
-                get_app_state,
-                clear_queue,
-                show_compact_window,
-                take_staged_sources,
-                sync_settings,
-                set_transfer_settings,
-                set_popup_remember,
-                close_app,
-                start_transfer,
-                pause_transfer,
-                resume_transfer,
-                cancel_transfer,
-                retry_failed_transfer,
-                resolve_conflict,
-                verify_file,
-                set_always_on_top,
-                minimize_window,
-                toggle_maximize_window,
-                pick_source_files,
-                pick_source_folder,
-                pick_destination_folder,
-                resolve_destination_path,
-                scan_items_preview,
-                get_current_transfer_state,
-                log_js,
-                capture_sentry_message,
-                register_shell_context_menu,
-                unregister_shell_context_menu,
-                is_shell_context_menu_registered,
-                open_external_url,
-                check_latest_release,
-                start_update_download,
-                install_app_update,
-                get_app_version,
-                get_staged_update,
-                is_portable_app,
-                get_history_sessions,
-                get_history_session_files,
-                delete_history_session,
-                clear_history,
-                export_history_session,
-                skip_current_file,
-                skip_files_by_id,
-                remove_queued_files,
-                show_in_folder,
-                open_folder,
-                start_dragging,
-                get_clipboard_files,
-                apply_staged_update_now
-            ])
+            .invoke_handler(tauri::generate_handler![carry_over_settings])
             .build(tauri::generate_context!())
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
             .run(|_app_handle, event| {
                 if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                    // The web window was given up while the native one stays. The app itself ends
-                    // through `finish_closing`.
+                    // The page with the settings of an older version was closed again. The app
+                    // itself ends through `finish_closing`.
                     api.prevent_exit();
                 }
             });

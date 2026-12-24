@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::{copy_window, log_engine, AppState, CurrentTransferState};
+use crate::{copy_window, details, log_engine, AppState, CurrentTransferState};
 
 /// The installer gives the Start menu shortcut the same one, so both share a taskbar button.
 const APP_ID: PCWSTR = w!("com.deepnode.copy");
@@ -88,7 +88,7 @@ pub fn run(state: AppState) {
         loop {
             let busy = state.is_busy();
             let fill = fill_of(&state.transfer_state.blocking_lock(), since.elapsed());
-            let windows = [copy_window::handle(), state.screens().details_handle()];
+            let windows = [copy_window::handle(), details::handle()];
             unsafe { progress.show(fill, windows.into_iter().flatten()) };
             if !busy && fill.is_none() {
                 break;

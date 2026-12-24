@@ -4,33 +4,23 @@
   "version": "0.3.7",
   "identifier": "com.deepnode.copy",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "frontendDist": "../web"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
         "create": false,
         "url": "index.html",
         "title": "DeepNode Copy",
-        "width": 960,
-        "height": 640,
-        "minWidth": 380,
-        "minHeight": 180,
-        "resizable": true,
-        "decorations": false,
-        "transparent": false,
-        "alwaysOnTop": false,
-        "center": true,
         "visible": false,
-        "focus": true
+        "focus": false,
+        "skipTaskbar": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://api.github.com https://github.com https://objects.githubusercontent.com https://*.sentry.io https://*.ingest.de.sentry.io; object-src 'none'; frame-src 'none';"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none';"
     }
   },
   "bundle": {

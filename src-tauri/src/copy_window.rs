@@ -1,13 +1,12 @@
-//! The small window that follows a transfer. Slint draws it on a thread of its own next to
-//! Tauri's event loop, so a copy needs no WebView2.
+//! The small window that follows a transfer.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use slint::winit_030::{winit, WinitWindowAccessor};
+use slint::winit_030::WinitWindowAccessor;
 use slint::ComponentHandle;
+use deepnode_core::engine::events::ConflictInfo;
 use tauri::AppHandle;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,9 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::jobs::{self, QueueView};
 use crate::screens::{self, Screen};
-use crate::texts::{self, font_for, mono_font, Strings};
+use crate::texts::{self, either as in_language, font_for, mono_font, Strings};
 use crate::ui::{ConflictTexts, CopyWindow, Labels, Stage, TransferTexts};
-use crate::{log_engine, popup, settings, signals, AppState, CurrentTransferState, FilePhase};
+use crate::{log_engine, popup, settings, signals, ui_thread, AppState, CurrentTransferState, FilePhase};
 
 /// Logical size, as laid out in `ui/copy.slint`: following the transfer and asking about a file.
 const SIZE: (f64, f64) = (580.0, 190.0);
@@ -28,31 +27,8 @@ const ASKING_SIZE: (f64, f64) = (580.0, 420.0);
 const CLOSES_AFTER: Duration = Duration::from_millis(2500);
 const REFRESH: Duration = Duration::from_millis(100);
 
-type Task = Box<dyn FnOnce(&Follower) + Send>;
-
-#[derive(Default)]
-struct WindowThread {
-    started: bool,
-    /// The window could not be drawn here; the detailed screen has to do.
-    failed: bool,
-    tasks: Vec<Task>,
-}
-static THREAD: Mutex<WindowThread> = Mutex::new(WindowThread { started: false, failed: false, tasks: Vec::new() });
-
 /// The Windows handle of the window, 0 before it was first shown.
 static HANDLE: AtomicIsize = AtomicIsize::new(0);
-
-thread_local! {
-    static FOLLOWER: RefCell<Option<Follower>> = const { RefCell::new(None) };
-}
-
-fn thread_state() -> std::sync::MutexGuard<'static, WindowThread> {
-    THREAD.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub fn has_failed() -> bool {
-    thread_state().failed
-}
 
 pub fn handle() -> Option<isize> {
     Some(HANDLE.load(Ordering::Relaxed)).filter(|&handle| handle != 0)
@@ -60,28 +36,17 @@ pub fn handle() -> Option<isize> {
 
 /// Shows the window with its top-left corner at a physical screen point, by default the pointer.
 pub fn show(app: &AppHandle, state: &AppState, at: Option<(i32, i32)>) {
-    let start = {
-        let mut thread = thread_state();
-        thread.tasks.push(Box::new(move |follower| follower.show(at)));
-        !std::mem::replace(&mut thread.started, true)
-    };
-    if start {
-        let (app, state) = (app.clone(), state.clone());
-        std::thread::spawn(move || run_window_thread(app, state));
-    } else {
-        // Fails only while the thread is still starting; it looks for tasks itself then.
-        let _ = slint::invoke_from_event_loop(run_tasks);
-    }
+    ui_thread::run(app, state, move |windows| windows.copy.show(at));
 }
 
 pub fn hide() {
-    add_task(|follower| follower.hide());
+    ui_thread::post(|windows| windows.copy.hide());
 }
 
 pub fn bring_to_front() {
-    add_task(|follower| {
-        follower.window.window().set_minimized(false);
-        follower.take_foreground();
+    ui_thread::post(|windows| {
+        windows.copy.window.window().set_minimized(false);
+        windows.copy.take_foreground();
     });
 }
 
@@ -90,60 +55,14 @@ pub fn show_error(strings: &'static Strings, reason: String) {
     let report = move || {
         std::thread::spawn(move || popup::show_error(strings, &reason));
     };
-    let usable = {
-        let thread = thread_state();
-        thread.started && !thread.failed
-    };
-    if usable {
-        add_task(|_| slint::Timer::single_shot(Duration::ZERO, report));
+    if ui_thread::is_running() {
+        ui_thread::post(|_| slint::Timer::single_shot(Duration::ZERO, report));
     } else {
         report();
     }
 }
 
-/// For a window that exists; without one there is nothing to do.
-fn add_task(task: impl FnOnce(&Follower) + Send + 'static) {
-    let mut thread = thread_state();
-    if thread.started && !thread.failed {
-        thread.tasks.push(Box::new(task));
-        drop(thread);
-        let _ = slint::invoke_from_event_loop(run_tasks);
-    }
-}
-
-fn run_tasks() {
-    FOLLOWER.with_borrow(|follower| {
-        let Some(follower) = follower else { return };
-        loop {
-            let tasks = std::mem::take(&mut thread_state().tasks);
-            if tasks.is_empty() {
-                return;
-            }
-            tasks.into_iter().for_each(|task| task(follower));
-        }
-    });
-}
-
-fn run_window_thread(app: AppHandle, state: AppState) {
-    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), slint::PlatformError> {
-        let follower = Follower::new(app.clone(), state.clone())?;
-        FOLLOWER.set(Some(follower));
-        slint::invoke_from_event_loop(run_tasks).map_err(|e| e.to_string())?;
-        slint::run_event_loop_until_quit()
-    }));
-    let reason = match ended {
-        Ok(Ok(())) => "its event loop ended".to_string(),
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "panic".to_string(),
-    };
-    log_engine(&format!("copy window failed: {reason}"));
-    thread_state().failed = true;
-    if state.screen() == Screen::Compact {
-        screens::show_details(&app, &state, None);
-    }
-}
-
-struct Follower {
+pub struct Follower {
     window: CopyWindow,
     app: AppHandle,
     state: AppState,
@@ -160,17 +79,7 @@ struct Follower {
 }
 
 impl Follower {
-    fn new(app: AppHandle, state: AppState) -> Result<Self, slint::PlatformError> {
-        use winit::platform::windows::{CornerPreference, EventLoopBuilderExtWindows, WindowAttributesExtWindows};
-        let mut event_loop = winit::event_loop::EventLoop::with_user_event();
-        event_loop.with_any_thread(true); // the main one belongs to Tauri
-        slint::BackendSelector::new()
-            .backend_name("winit".into())
-            .renderer_name("software".into())
-            .with_winit_event_loop_builder(event_loop)
-            .with_winit_window_attributes_hook(|attributes| attributes.with_corner_preference(CornerPreference::Round))
-            .select()?;
-
+    pub fn new(app: AppHandle, state: AppState) -> Result<Self, slint::PlatformError> {
         let window = CopyWindow::new()?;
         window.set_mono_font(mono_font().into());
         connect(&window, &app, &state);
@@ -212,26 +121,24 @@ impl Follower {
         }
         if let Err(e) = self.window.show() {
             log_engine(&format!("copy window could not be shown: {e}"));
-            thread_state().failed = true;
-            return screens::show_details(&self.app, &self.state, at);
+            return ui_thread::give_up();
         }
         self.window.window().set_minimized(false);
         self.timer.start(slint::TimerMode::Repeated, REFRESH, || {
-            FOLLOWER.with_borrow(|follower| follower.iter().for_each(Follower::tick));
+            ui_thread::with(|windows| windows.copy.tick());
         });
         // The Windows window exists once the event loop has seen the request.
         slint::Timer::single_shot(Duration::ZERO, || {
-            FOLLOWER.with_borrow(|follower| {
-                let Some(follower) = follower else { return };
-                follower.take_foreground();
+            ui_thread::with(|windows| {
+                windows.copy.take_foreground();
                 signals::announce_takeover();
-                screens::hide_details(&follower.app, &follower.state);
+                windows.hide_details();
                 log_engine("copy window opened");
             });
         });
     }
 
-    fn hide(&self) {
+    pub fn hide(&self) {
         self.timer.stop();
         let _ = self.window.hide();
         self.window.set_opening_details(false);
@@ -294,15 +201,7 @@ impl Follower {
         }
         if let Some(conflict) = conflict {
             self.window.set_apply_to_all(false);
-            self.window.set_conflict(ConflictTexts {
-                name: conflict.filename.as_str().into(),
-                name_font: font_for(&conflict.filename, language, "Segoe UI").into(),
-                source_size: format_bytes(conflict.src_size).into(),
-                source_date: format_date(conflict.src_modified, language).into(),
-                target_size: format_bytes(conflict.dst_size).into(),
-                target_date: format_date(conflict.dst_modified, language).into(),
-                source_is_newer: conflict.src_modified >= conflict.dst_modified,
-            });
+            self.window.set_conflict(conflict_texts(conflict, language));
         }
         self.window.set_asking(conflict.is_some());
         if conflict.is_some() && self.window.window().is_visible() {
@@ -332,8 +231,8 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
     use tauri::async_runtime::{block_on, spawn};
 
     window.on_pause_or_resume({
-        let (app, state) = (app.clone(), state.clone());
-        move || block_on(crate::toggle_pause(&app, &state))
+        let state = state.clone();
+        move || block_on(crate::toggle_pause(&state))
     });
     window.on_skip({
         let state = state.clone();
@@ -352,7 +251,7 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
             let (app, state) = (app.clone(), state.clone());
             spawn(async move {
                 if let Err(reason) = crate::retry_failed(&app, &state).await {
-                    screens::show_failure(&app, &state, reason);
+                    screens::show_failure(&state, reason);
                 }
             });
         }
@@ -365,8 +264,8 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
         }
     });
     window.on_clear_queue({
-        let (app, state) = (app.clone(), state.clone());
-        move || jobs::clear(&app, &state)
+        let state = state.clone();
+        move || jobs::clear(&state)
     });
     window.on_details({
         let (window, app, state) = (window.as_weak(), app.clone(), state.clone());
@@ -378,8 +277,8 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
         }
     });
     window.on_toggle_pin({
-        let (app, state) = (app.clone(), state.clone());
-        move || screens::set_pinned(&app, &state, !state.is_pinned())
+        let state = state.clone();
+        move || state.set_pinned(!state.is_pinned())
     });
     window.on_minimize({
         let window = window.as_weak();
@@ -413,7 +312,7 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
     });
 }
 
-fn stage_of(transfer: &CurrentTransferState, paused: bool) -> Stage {
+pub fn stage_of(transfer: &CurrentTransferState, paused: bool) -> Stage {
     match transfer.status.as_str() {
         "paused" => Stage::Paused,
         "scanning" if paused => Stage::Paused,
@@ -425,16 +324,7 @@ fn stage_of(transfer: &CurrentTransferState, paused: bool) -> Stage {
     }
 }
 
-/// Texts that exist in two languages only.
-fn in_language(language: &str, turkish: &'static str, english: &'static str) -> &'static str {
-    if language == "tr" {
-        turkish
-    } else {
-        english
-    }
-}
-
-fn labels(language: &str, strings: &Strings) -> Labels {
+pub fn labels(language: &str, strings: &Strings) -> Labels {
     let t = |turkish, english| in_language(language, turkish, english).into();
     Labels {
         pause: strings.pause.into(),
@@ -477,6 +367,26 @@ fn labels(language: &str, strings: &Strings) -> Labels {
     }
 }
 
+pub fn conflict_texts(conflict: &ConflictInfo, language: &str) -> ConflictTexts {
+    ConflictTexts {
+        name: conflict.filename.as_str().into(),
+        name_font: font_for(&conflict.filename, language, "Segoe UI").into(),
+        source_size: format_bytes(conflict.src_size).into(),
+        source_date: format_date(conflict.src_modified, language).into(),
+        target_size: format_bytes(conflict.dst_size).into(),
+        target_date: format_date(conflict.dst_modified, language).into(),
+        source_is_newer: conflict.src_modified >= conflict.dst_modified,
+    }
+}
+
+/// What is done with the current file once its bytes are copied.
+pub fn phase_text(phase: FilePhase, language: &str) -> String {
+    match phase {
+        FilePhase::Writing => in_language(language, "Diske yazılıyor…", "Writing to disk…").to_string(),
+        FilePhase::Verifying { percent } => format!("{} {percent}%", in_language(language, "Doğrulanıyor", "Verifying")),
+    }
+}
+
 fn transfer_texts(
     transfer: &CurrentTransferState,
     stage: Stage,
@@ -496,10 +406,7 @@ fn transfer_texts(
         (Some(source), Some(destination)) => format!("{source} → {destination}"),
         _ => t("Aktarım kuyruğu boş — Dosya bekleniyor", "Transfer queue empty — Ready for files").to_string(),
     };
-    let phase = transfer.phase.filter(|_| stage == Stage::Running).map(|phase| match phase {
-        FilePhase::Writing => t("Diske yazılıyor…", "Writing to disk…").to_string(),
-        FilePhase::Verifying { percent } => format!("{} {percent}%", t("Doğrulanıyor", "Verifying")),
-    });
+    let phase = transfer.phase.filter(|_| stage == Stage::Running).map(|phase| phase_text(phase, language));
     let percentage = stats.overall_percentage.clamp(0.0, 100.0);
     let remaining = format_eta(if stage == Stage::Canceled { 0 } else { stats.eta_seconds }, strings);
     let result = match stage {
@@ -553,7 +460,7 @@ fn transfer_texts(
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes == 0 {
         return "0 B".to_string();
@@ -566,7 +473,7 @@ fn format_bytes(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-fn format_speed(bytes_per_second: u64) -> String {
+pub fn format_speed(bytes_per_second: u64) -> String {
     const GB: f64 = 1_073_741_824.0;
     let speed = bytes_per_second as f64;
     if speed >= GB {
@@ -576,7 +483,7 @@ fn format_speed(bytes_per_second: u64) -> String {
     }
 }
 
-fn format_eta(seconds: u64, strings: &Strings) -> String {
+pub fn format_eta(seconds: u64, strings: &Strings) -> String {
     let Strings { seconds: s, minutes: m, hours: h, .. } = strings;
     match seconds {
         0..=59 => format!("{seconds} {s}"),
@@ -586,7 +493,7 @@ fn format_eta(seconds: u64, strings: &Strings) -> String {
 }
 
 /// A file time the way the language writes it; seconds since 1970, 0 when unknown.
-fn format_date(modified: u64, language: &str) -> String {
+pub fn format_date(modified: u64, language: &str) -> String {
     use chrono::TimeZone;
     let time = i64::try_from(modified).ok().filter(|&t| t > 0).and_then(|t| chrono::Local.timestamp_opt(t, 0).single());
     let Some(time) = time else { return "-".to_string() };

@@ -140,7 +140,7 @@ fn show(
         let (popup, mono) = (popup.as_weak(), mono_font());
         let direct = format!(
             "{} ({} & xxHash3)",
-            if request.move_files { strings.move_ } else { strings.copy },
+            if request.move_files { strings.move_files } else { strings.copy },
             strings.direct_io
         );
         let queued = if language == "tr" {
@@ -378,7 +378,7 @@ fn explorer_copy(request: &Request) -> Result<(), String> {
     Ok(())
 }
 
-fn message_box(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+pub fn message_box(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let (text, title) = (HSTRING::from(text), HSTRING::from("DeepNode Copy"));
     unsafe { MessageBoxW(None, &text, &title, style | MB_TOPMOST | MB_SETFOREGROUND) }
 }
@@ -432,6 +432,19 @@ pub fn target_rect(anchor: Option<(i32, i32)>, logical: (f64, f64)) -> Option<RE
     let scale = dpi.max(96) as f64 / 96.0;
     let size = ((logical.0 * scale).round() as i32, (logical.1 * scale).round() as i32);
     Some(fit(info.rcWork, at, size))
+}
+
+/// The same in the middle of the screen the mouse pointer is on.
+pub fn centered_rect(logical: (f64, f64)) -> Option<RECT> {
+    let mut pointer = POINT::default();
+    unsafe { GetCursorPos(&mut pointer) }.ok()?;
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST), &mut info) };
+    let work = info.rcWork;
+    let size = target_rect(Some((work.left, work.top)), logical)?;
+    let left = (work.left + work.right - (size.right - size.left)) / 2;
+    let top = (work.top + work.bottom - (size.bottom - size.top)) / 2;
+    target_rect(Some((left, top)), logical)
 }
 
 /// Shifts, never flips, a window that would leave the work area (the screen without taskbar).

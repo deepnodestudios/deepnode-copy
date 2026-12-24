@@ -2,11 +2,13 @@
 
 use crate::settings::Settings;
 
-/// The texts shown, taken from `src/i18n.ts` at build time.
+/// The texts that exist in all languages, taken from `texts.json` at build time.
 pub struct Strings {
+    pub code: &'static str,
+    pub native_name: &'static str,
     pub app_title: &'static str,
     pub copy: &'static str,
-    pub move_: &'static str,
+    pub move_files: &'static str,
     pub direct_io: &'static str,
     pub selected_items: &'static str,
     pub cancel: &'static str,
@@ -19,8 +21,30 @@ pub struct Strings {
     pub seconds: &'static str,
     pub minutes: &'static str,
     pub hours: &'static str,
+    pub retry_failed: &'static str,
+    pub about: &'static str,
+    pub version: &'static str,
+    pub check_updates: &'static str,
+    pub checking_updates: &'static str,
+    pub up_to_date: &'static str,
+    pub update_available: &'static str,
+    pub download_install: &'static str,
+    pub downloading: &'static str,
+    pub install_started: &'static str,
+    pub update_error: &'static str,
+    pub retry_download: &'static str,
 }
 include!(concat!(env!("OUT_DIR"), "/texts.rs"));
+
+/// All languages, in the order the settings list them.
+pub fn all() -> &'static [Strings] {
+    LANGUAGES
+}
+
+/// Of texts that exist in two languages only.
+pub fn either<'a>(language: &str, turkish: &'a str, english: &'a str) -> &'a str {
+    if language == "tr" { turkish } else { english }
+}
 
 /// The language the user picked in the app, or the one Windows is shown in.
 pub fn for_user(settings: &Settings) -> (&'static str, &'static Strings) {
@@ -80,9 +104,9 @@ fn texts_for(wanted: Option<&str>) -> (&'static str, &'static Strings) {
         "zh" => "zh-CN",
         other => other,
     };
-    let find = |code: &str| LANGUAGES.iter().find(|(language, _)| *language == code);
-    let (language, strings) = find(supported).or_else(|| find("tr")).expect("Turkish is always there");
-    (language, strings)
+    let find = |code: &str| LANGUAGES.iter().find(|strings| strings.code == code);
+    let strings = find(supported).or_else(|| find("tr")).expect("Turkish is always there");
+    (strings.code, strings)
 }
 
 #[cfg(test)]
@@ -101,11 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn texts_come_from_the_web_translations() {
+    fn every_language_has_its_texts() {
         assert_eq!(LANGUAGES.len(), 20);
         let (_, turkish) = texts_for(Some("tr"));
-        assert_eq!((turkish.copy, turkish.cancel), ("Kopyala", "İptal Et"));
-        assert!(LANGUAGES.iter().all(|(_, s)| !s.app_title.is_empty() && !s.status_failed.is_empty()));
+        assert_eq!((turkish.copy, turkish.cancel, turkish.native_name), ("Kopyala", "İptal Et", "Türkçe"));
+        assert!(LANGUAGES.iter().all(|s| !s.app_title.is_empty() && s.downloading.contains("{n}")));
     }
 
     #[test]

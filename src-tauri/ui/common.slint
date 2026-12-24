@@ -1,4 +1,4 @@
-// Building blocks both native windows share. Icon outlines: lucide (ISC licence).
+// Building blocks of the native windows. Icon outlines: lucide (ISC licence).
 
 export global Dir {
     in property <bool> rtl;
@@ -83,5 +83,96 @@ export component DragArea inherits TouchArea {
         if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
             root.drag();
         }
+    }
+}
+
+export component Tip inherits Rectangle {
+    in property <string> text;
+    in property <string> font;
+    width: min(label.preferred-width, 440px) + 16px;
+    height: label.preferred-height + 10px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: #334155;
+    background: #0f172a;
+    label := Text {
+        width: min(self.preferred-width, 440px);
+        text: root.text;
+        font-family: root.font;
+        color: #e2e8f0;
+        font-size: 11px;
+        wrap: char-wrap;
+    }
+}
+
+/// A button with an outline icon and, unless it is empty, a text.
+export component Button inherits FocusScope {
+    in property <string> text;
+    /// What a screen reader says, and the tooltip of a button without text.
+    in property <string> tip;
+    in property <string> outline;
+    in property <bool> filled-icon;
+    in property <length> icon-size: 14px;
+    in property <length> inset: 14px;
+    in property <length> radius: 12px;
+    in property <int> weight: 600;
+    in property <brush> color: #121827;
+    in property <brush> hover-color: #1a233a;
+    in property <brush> text-color: #e2e8f0;
+    in property <brush> hover-text-color: root.text-color;
+    in property <color> outline-color: #1e293b;
+    callback clicked;
+
+    private property <bool> hover: touch.has-hover && root.enabled;
+    private property <length> before-text: root.icon-size == 0px ? 0px : root.icon-size + 6px;
+    private property <length> content: root.text == "" ? root.icon-size : root.before-text + label.preferred-width;
+
+    width: root.content + 2 * root.inset;
+    height: 28px;
+    focus-on-click: false;
+    accessible-role: button;
+    accessible-label: root.text == "" ? root.tip : root.text;
+    accessible-description: root.text == "" ? "" : root.tip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        border-radius: min(root.radius, self.height / 2);
+        border-width: 1px;
+        border-color: root.has-focus ? #a5b4fc : root.outline-color;
+        background: root.hover ? root.hover-color : root.color;
+    }
+    icon := Icon {
+        private property <length> at: (root.width - root.content) / 2;
+        x: Dir.x(self.at, self.width, root.width);
+        width: root.icon-size;
+        height: root.icon-size;
+        outline: root.outline;
+        stroke: label.color;
+        fill: root.filled-icon ? label.color : transparent;
+    }
+    label := Text {
+        x: Dir.x((root.width - root.content) / 2 + root.before-text, self.width, root.width);
+        accessible-role: none; // the button says it
+        text: root.text;
+        color: root.hover ? root.hover-text-color : root.text-color;
+        font-size: 12px;
+        font-weight: root.weight;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.tip != "": Tooltip {
+        Tip { text: root.tip; }
     }
 }

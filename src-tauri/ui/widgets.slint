@@ -1,0 +1,432 @@
+// Building blocks of the detailed window: rows that mirror for right-to-left languages, scrolling,
+// text fields and selection lists.
+
+import { Dir, Fonts, Icon, Tip } from "common.slint";
+import { Icons } from "icons.slint";
+
+/// For texts that exist in two languages only.
+export global Say {
+    in property <bool> turkish: true;
+    pure public function t(turkish: string, english: string) -> string {
+        root.turkish ? turkish : english
+    }
+}
+
+/// A row that begins where reading starts.
+export component Line inherits FlexboxLayout {
+    flex-wrap: no-wrap;
+    flex-direction: Dir.rtl ? row-reverse : row;
+    alignment: stretch;
+    cross-axis-alignment: center;
+}
+
+/// Text that is cut off with "..." when there is no room, and then shows itself as a tooltip.
+export component Label inherits Text {
+    in property <string> tip;
+    overflow: elide;
+    horizontal-alignment: Dir.rtl ? right : left;
+    if root.tip != "": Tooltip {
+        Tip { text: root.tip; font: root.font-family; }
+    }
+}
+
+/// The box of a selectable row. Without a name of its own: the row says what it is.
+export component Tick inherits TouchArea {
+    in property <bool> checked;
+    in property <bool> partly;
+    in property <string> label;
+
+    width: 13px;
+    height: 13px;
+    mouse-cursor: pointer;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.clicked(); }
+
+    Rectangle {
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.checked || root.partly ? #3b82f6 : root.has-hover ? #94a3b8 : #64748b;
+        background: root.checked || root.partly ? #2563eb : #1b2130;
+    }
+    if root.checked || root.partly: Icon {
+        width: 11px;
+        height: 11px;
+        outline: root.checked ? Icons.check : Icons.minus;
+        stroke: white;
+    }
+}
+
+component ScrollBar inherits TouchArea {
+    in property <length> content;
+    in property <length> page;
+    in-out property <length> position;
+
+    private property <length> hidden: max(0px, root.content - root.page);
+    private property <length> thumb: max(28px, root.height * (root.page / max(1px, root.content)));
+    private property <length> free: max(1px, root.height - root.thumb);
+    private property <length> grabbed-at;
+    private property <length> position-then;
+
+    visible: root.hidden > 0px;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+            private-bar.jump();
+            root.grabbed-at = root.mouse-y;
+            root.position-then = root.position;
+        }
+    }
+    moved => {
+        if (root.pressed) {
+            root.position = -clamp(-root.position-then + (root.mouse-y - root.grabbed-at) * (root.hidden / root.free), 0px, root.hidden);
+        }
+    }
+    private-bar := Rectangle {
+        // A click beside the thumb brings it there.
+        function jump() {
+            if (root.mouse-y < self.y || root.mouse-y > self.y + self.height) {
+                root.position = -clamp((root.mouse-y - root.thumb / 2) * (root.hidden / root.free), 0px, root.hidden);
+            }
+        }
+        x: 2px;
+        y: root.hidden > 0px ? root.free * (-root.position / root.hidden) : 0px;
+        width: 6px;
+        height: root.thumb;
+        border-radius: 3px;
+        background: root.has-hover || root.pressed ? #ffffff40 : #ffffff26;
+    }
+}
+
+export component ScrollArea inherits Rectangle {
+    out property <length> visible-width <=> area.width;
+    out property <length> visible-height <=> area.height;
+    in-out property <length> content-width <=> area.content-width;
+    in-out property <length> content-height <=> area.content-height;
+    in-out property <length> content-y <=> area.content-y;
+
+    clip: true;
+    area := Flickable {
+        mouse-drag-pan-enabled: false;
+        width: root.width;
+        height: root.height;
+        @children
+    }
+    ScrollBar {
+        x: Dir.rtl ? 0px : root.width - self.width;
+        width: 10px;
+        height: root.height;
+        content: root.content-height;
+        page: root.visible-height;
+        position <=> root.content-y;
+    }
+}
+
+/// Slint creates only the visible rows of a `for` directly inside. It goes by this name.
+export component ListView inherits ScrollArea {
+    accessible-role: list;
+    @children
+}
+
+component MenuLine inherits TouchArea {
+    in property <string> text;
+    in property <string> outline;
+    height: 28px;
+    mouse-cursor: pointer;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        border-radius: 6px;
+        background: root.has-hover ? #1e293b : transparent;
+    }
+    Icon {
+        x: Dir.x(10px, self.width, root.width);
+        width: 13px;
+        height: 13px;
+        outline: root.outline;
+        stroke: #94a3b8;
+    }
+    Text {
+        x: Dir.x(32px, self.width, root.width);
+        text: root.text;
+        color: #e2e8f0;
+        font-size: 12px;
+    }
+}
+
+/// One line of text, with the usual menu on a right click.
+export component TextField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> font;
+    out property <bool> active <=> input.has-focus;
+    callback edited(string);
+    callback accepted;
+
+    forward-focus: input;
+    horizontal-stretch: 1;
+    min-width: 60px;
+    clip: true;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value <=> root.text;
+    accessible-placeholder-text: root.placeholder;
+    accessible-action-set-value(value) => {
+        input.text = value;
+        root.edited(value);
+    }
+
+    // Below the text, which leaves right clicks alone.
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                input.focus();
+                menu.show();
+            }
+        }
+    }
+    Text {
+        x: Dir.x(0px, self.width, root.width);
+        width: root.width;
+        visible: input.text == "" && input.preedit-text == "";
+        text: root.placeholder;
+        color: #64748b;
+        font-size: 12px;
+        font-family: root.font;
+        overflow: elide;
+        horizontal-alignment: Dir.rtl ? right : left;
+    }
+    input := TextInput {
+        private property <length> cursor;
+        // Keeps the cursor in sight when the text is longer than the field.
+        function follow() {
+            if (self.preferred-width < root.width) {
+                self.x = 0px;
+            } else if (self.cursor + self.x > root.width - 2px) {
+                self.x = root.width - self.cursor - 2px;
+            } else if (self.cursor + self.x < 0px) {
+                self.x = -self.cursor;
+            }
+        }
+        x: 0px;
+        width: max(root.width, self.preferred-width + 2px);
+        height: root.height;
+        accessible-role: none;
+        vertical-alignment: center;
+        horizontal-alignment: Dir.rtl ? right : left;
+        color: #e2e8f0;
+        selection-background-color: #2563eb;
+        selection-foreground-color: white;
+        font-size: 12px;
+        font-family: root.font;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+        cursor-position-changed(position) => {
+            self.cursor = position.x;
+            self.follow();
+        }
+    }
+    menu := PopupWindow {
+        x: 8px;
+        y: root.height + 4px;
+        width: 160px;
+        height: 4 * 28px + 10px;
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: #1e293b;
+            background: #0c1220;
+            VerticalLayout {
+                padding: 5px;
+                MenuLine { text: Say.t("Kes", "Cut"); outline: Icons.cut; clicked => { input.cut(); root.edited(input.text); } }
+                MenuLine { text: Say.t("Kopyala", "Copy"); outline: Icons.copy; clicked => { input.copy(); } }
+                MenuLine { text: Say.t("Yapıştır", "Paste"); outline: Icons.paste; clicked => { input.paste(); root.edited(input.text); } }
+                MenuLine { text: Say.t("Tümünü Seç", "Select All"); outline: Icons.select-all; clicked => { input.select-all(); } }
+            }
+        }
+    }
+}
+
+export struct Choice { text: string, font: string }
+
+export component Select inherits FocusScope {
+    in property <string> label;
+    in property <[Choice]> choices;
+    in property <int> current;
+    callback chosen(int);
+
+    height: 34px;
+    focus-on-click: false;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.choices[root.current].text;
+    accessible-expandable: true;
+    accessible-expanded: list.is-open;
+    accessible-action-default => { list.show(); }
+    accessible-action-expand => { list.show(); }
+
+    function move(by: int) {
+        if (root.current + by >= 0 && root.current + by < root.choices.length) {
+            root.chosen(root.current + by);
+        }
+    }
+    key-pressed(event) => {
+        if (event.text == Key.UpArrow) {
+            root.move(-1);
+            return accept;
+        }
+        if (event.text == Key.DownArrow) {
+            root.move(1);
+            return accept;
+        }
+        if (event.text == Key.Return || event.text == " ") {
+            list.show();
+            return accept;
+        }
+        if (event.text == Key.Escape && list.is-open) {
+            list.close();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.has-focus ? #a5b4fc : touch.has-hover ? #475569 : #334155;
+        background: #121827;
+    }
+    Label {
+        x: Dir.x(13px, self.width, root.width);
+        width: root.width - 48px;
+        text: root.choices[root.current].text;
+        font-family: root.choices[root.current].font;
+        color: white;
+        font-size: 12px;
+    }
+    Icon {
+        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        width: 14px;
+        height: 14px;
+        outline: Icons.down;
+        stroke: #e2e8f0;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { list.show(); }
+    }
+    list := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: root.width;
+        height: min(root.choices.length * 28px + 10px, 262px);
+        Rectangle {
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #334155;
+            background: #0b0f19;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000080;
+            ScrollArea {
+                x: 1px;
+                y: 5px;
+                width: parent.width - 2px;
+                height: parent.height - 10px;
+                content-height: root.choices.length * 28px;
+                // The current one is in sight.
+                content-y: -clamp(root.current * 28px - self.height / 2, 0px, max(0px, root.choices.length * 28px - self.height));
+                for choice[i] in root.choices: option := TouchArea {
+                    x: 4px;
+                    y: i * 28px;
+                    width: parent.width - 8px;
+                    height: 28px;
+                    mouse-cursor: pointer;
+                    accessible-role: list-item;
+                    accessible-label: choice.text;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.current;
+                    accessible-item-index: i;
+                    accessible-action-default => { self.clicked(); }
+                    clicked => {
+                        root.chosen(i);
+                        list.close();
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        background: i == root.current ? #2563eb : option.has-hover ? #1e293b : transparent;
+                    }
+                    Label {
+                        x: Dir.x(9px, self.width, parent.width);
+                        width: parent.width - 18px;
+                        text: choice.text;
+                        font-family: choice.font;
+                        color: i == root.current ? white : #cbd5e1;
+                        font-size: 12px;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Coloured pill, such as "Tamamlandı".
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <string> outline;
+    in property <color> tone;
+    in property <bool> dot;
+    in property <string> font;
+    in property <length> text-size: 10px;
+
+    height: 20px;
+    width: words.preferred-width + (root.dot || root.outline != "" ? 32px : 16px);
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.tone.with-alpha(0.35);
+    background: root.tone.with-alpha(0.13);
+    if root.dot: Rectangle {
+        x: Dir.x(9px, self.width, root.width);
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.tone;
+    }
+    if root.outline != "": Icon {
+        x: Dir.x(8px, self.width, root.width);
+        width: 12px;
+        height: 12px;
+        outline: root.outline;
+        stroke: root.tone;
+    }
+    words := Text {
+        x: Dir.x(root.dot || root.outline != "" ? 23px : 8px, self.width, root.width);
+        text: root.text;
+        color: root.tone;
+        font-size: root.text-size;
+        font-weight: 700;
+        font-family: root.font;
+    }
+}
+
+/// Dims the window below a dialog and closes the dialog on a click beside it.
+export component Backdrop inherits FocusScope {
+    callback dismissed;
+    init => { self.focus(); }
+    key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            root.dismissed();
+            return accept;
+        }
+        reject
+    }
+    Rectangle { background: #000000b8; }
+    TouchArea {
+        clicked => { root.dismissed(); }
+        scroll-event => { accept }
+    }
+    @children
+}

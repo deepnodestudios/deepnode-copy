@@ -1,6 +1,6 @@
-//! The settings the native windows need: language, the choice window's memory and how transfers
-//! run. They live in `%APPDATA%\DeepNodeCopy\settings.json`, which every process of the app reads
-//! and writes. Older versions kept them in the web UI's browser storage.
+//! The settings: language, the choice window's memory and how transfers run. They live in
+//! `%APPDATA%\DeepNodeCopy\settings.json`, which every process of the app reads and writes. Versions
+//! up to 0.3.7 kept them in the browser storage of their web page.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ pub enum Choice {
     DeepnodeCopy,
 }
 
-/// How transfers run. The values are the ones the web UI's selection lists use.
+/// How transfers run. The values are those of the older versions; the settings page lists them.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct TransferSettings {
@@ -39,12 +39,12 @@ impl Default for TransferSettings {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    /// `None` until the web UI has stored the user's language.
+    /// `None` until the user has chosen one: the language of Windows.
     pub language: Option<String>,
     /// Preselect `last_choice` instead of DeepNode Copy.
     pub remember: bool,
     pub last_choice: Option<Choice>,
-    /// `None` until the web UI has carried over what older versions stored.
+    /// `None` until the user has changed one, or those of an older version were carried over.
     pub transfer: Option<TransferSettings>,
 }
 
@@ -92,9 +92,8 @@ pub fn update(path: &Path, change: impl FnOnce(&mut Settings)) -> std::io::Resul
 }
 
 impl Settings {
-    /// Stores the web UI's language. The first time, the other values carry over what older
-    /// versions kept in the browser storage; answers given since then win.
-    pub fn sync_with_web_ui(
+    /// Takes on what an older version kept in the browser storage. What was chosen since then wins.
+    pub fn carry_over(
         &mut self,
         language: String,
         remember: bool,
@@ -105,7 +104,7 @@ impl Settings {
             self.remember &= remember;
             self.last_choice = self.last_choice.or(last_choice);
         }
-        self.language = Some(language);
+        self.language.get_or_insert(language);
         self.transfer.get_or_insert(transfer);
     }
 }
@@ -120,7 +119,7 @@ mod tests {
         let file = dir.join("settings.json");
         assert_eq!(load(&file), None);
 
-        update(&file, |s| s.sync_with_web_ui("de".into(), false, None, Default::default())).unwrap();
+        update(&file, |s| s.carry_over("de".into(), false, None, Default::default())).unwrap();
         let last = update(&file, |s| s.last_choice = Some(Choice::Explorer)).unwrap();
 
         assert_eq!(
@@ -139,10 +138,10 @@ mod tests {
 
     #[test]
     fn browser_storage_counts_only_the_first_time() {
-        // The choice window was used before the web UI ran for the first time.
+        // The choice window was used before anything was carried over.
         let mut settings = Settings { last_choice: Some(Choice::Explorer), ..Default::default() };
         let old = TransferSettings { conflict_policy: "older".into(), direct_io: true, ..Default::default() };
-        settings.sync_with_web_ui("en".into(), false, Some(Choice::DeepnodeCopy), old.clone());
+        settings.carry_over("en".into(), false, Some(Choice::DeepnodeCopy), old.clone());
         assert_eq!((settings.remember, settings.last_choice), (false, Some(Choice::Explorer)));
         assert_eq!(settings.transfer, Some(old));
 
@@ -150,8 +149,8 @@ mod tests {
         settings.remember = true;
         let new = TransferSettings { conflict_policy: "skip".into(), ..Default::default() };
         settings.transfer = Some(new.clone());
-        settings.sync_with_web_ui("fr".into(), false, None, TransferSettings::default());
-        assert_eq!((settings.remember, settings.language.as_deref()), (true, Some("fr")));
+        settings.carry_over("fr".into(), false, None, TransferSettings::default());
+        assert_eq!((settings.remember, settings.language.as_deref()), (true, Some("en")));
         assert_eq!(settings.transfer, Some(new));
     }
 
@@ -165,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn choice_names_match_the_web_ui() {
+    fn choice_names_match_the_older_versions() {
         assert_eq!(serde_json::to_string(&Choice::DeepnodeCopy).unwrap(), "\"deepnode-copy\"");
         assert_eq!(serde_json::to_string(&Choice::Explorer).unwrap(), "\"explorer\"");
     }

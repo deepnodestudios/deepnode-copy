@@ -1,0 +1,725 @@
+// What the detailed window shows on top of its pages: the menu of the file list, a file's
+// properties, and what the program is and whether there is a newer one.
+
+import { Button, Dir, Fonts, Icon } from "common.slint";
+import { Icons } from "icons.slint";
+import { RowState } from "queue.slint";
+import { Badge, Label, Line, Say, ScrollArea } from "widgets.slint";
+
+export enum MenuCommand { skip, remove, retry, add-files, add-folder, show-source, show-target, copy-path, select-all, properties, clear }
+
+component Entry inherits TouchArea {
+    in property <string> text;
+    in property <string> outline;
+    in property <color> icon-color: #60a5fa;
+    in property <color> text-color: #e2e8f0;
+    in property <color> hover-color: #1e293b;
+    height: 32px;
+    mouse-cursor: self.enabled ? pointer : default;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        border-radius: 8px;
+        background: root.has-hover && root.enabled ? root.hover-color : transparent;
+    }
+    Icon {
+        x: Dir.x(12px, self.width, root.width);
+        width: 14px;
+        height: 14px;
+        outline: root.outline;
+        stroke: root.enabled ? root.icon-color : #475569;
+    }
+    Text {
+        x: Dir.x(36px, self.width, root.width);
+        text: root.text;
+        color: root.enabled ? root.text-color : #475569;
+        font-size: 12px;
+        font-weight: 500;
+    }
+}
+
+component Separator inherits Rectangle {
+    height: 9px;
+    Rectangle { height: 1px; background: #172136; }
+}
+
+export component FileMenu inherits Rectangle {
+    /// Opened on a row, not on the empty part of the list.
+    in property <bool> on-row;
+    in property <bool> can-retry;
+    /// A transfer runs.
+    in property <bool> active;
+    in property <Point> at;
+    callback chosen(MenuCommand);
+    callback dismissed;
+
+    TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { root.dismissed(); }
+        }
+        scroll-event => { accept }
+    }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.dismissed(); }
+            accept
+        }
+    }
+    Rectangle {
+        x: clamp(Dir.rtl ? root.at.x - self.width : root.at.x, 4px, max(4px, root.width - self.width - 8px));
+        y: clamp(root.at.y, 4px, max(4px, root.height - self.height - 8px));
+        width: 232px;
+        height: entries.preferred-height;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: #1e293b;
+        background: #0c1220;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #000000a0;
+        entries := VerticalLayout {
+            padding: 6px;
+            alignment: start;
+            if root.on-row: Entry {
+                enabled: root.active;
+                text: Say.t("Bu Dosyayı Atla", "Skip File");
+                outline: Icons.skip;
+                icon-color: #fcd34d;
+                text-color: #fcd34d;
+                hover-color: #33230f;
+                clicked => { root.chosen(MenuCommand.skip); }
+            }
+            if root.on-row: Entry {
+                text: Say.t("Listeden Çıkar", "Remove from Queue");
+                outline: Icons.trash;
+                icon-color: #fda4af;
+                text-color: #fda4af;
+                hover-color: #331322;
+                clicked => { root.chosen(MenuCommand.remove); }
+            }
+            if root.on-row && root.can-retry: Entry {
+                text: Say.t("Tekrar Dene", "Retry");
+                outline: Icons.rerun;
+                icon-color: #6ee7b7;
+                text-color: #6ee7b7;
+                hover-color: #0c2b28;
+                clicked => { root.chosen(MenuCommand.retry); }
+            }
+            if root.on-row: Separator { }
+            Entry {
+                text: Say.t("Dosya Ekle...", "Add Files...");
+                outline: Icons.file-plus;
+                clicked => { root.chosen(MenuCommand.add-files); }
+            }
+            Entry {
+                text: Say.t("Klasör Ekle...", "Add Folder...");
+                outline: Icons.folder-plus;
+                clicked => { root.chosen(MenuCommand.add-folder); }
+            }
+            Separator { }
+            if root.on-row: Entry {
+                text: Say.t("Dosya Konumunu Aç (Kaynak)", "Open Source Location");
+                outline: Icons.folder-open;
+                clicked => { root.chosen(MenuCommand.show-source); }
+            }
+            if root.on-row: Entry {
+                text: Say.t("Hedef Konumunu Aç", "Open Target Folder");
+                outline: Icons.open-out;
+                icon-color: #22d3ee;
+                clicked => { root.chosen(MenuCommand.show-target); }
+            }
+            if root.on-row: Entry {
+                text: Say.t("Dosya Yolunu Kopyala", "Copy Path");
+                outline: Icons.copy;
+                icon-color: #94a3b8;
+                text-color: #cbd5e1;
+                clicked => { root.chosen(MenuCommand.copy-path); }
+            }
+            if root.on-row: Separator { }
+            Entry {
+                text: Say.t("Tümünü Seç", "Select All");
+                outline: Icons.select-all;
+                icon-color: #94a3b8;
+                text-color: #cbd5e1;
+                clicked => { root.chosen(MenuCommand.select-all); }
+            }
+            if root.on-row: Entry {
+                text: Say.t("Özellikler...", "Properties...");
+                outline: Icons.info;
+                text-color: #93c5fd;
+                hover-color: #142650;
+                clicked => { root.chosen(MenuCommand.properties); }
+            }
+            if !root.on-row: Entry {
+                enabled: !root.active;
+                text: Say.t("Kuyruğu Temizle", "Clear Queue");
+                outline: Icons.trash;
+                icon-color: #fda4af;
+                text-color: #fda4af;
+                hover-color: #331322;
+                clicked => { root.chosen(MenuCommand.clear); }
+            }
+        }
+    }
+}
+
+export struct FileFacts {
+    name: string,
+    name-font: string,
+    source: string,
+    source-font: string,
+    target: string,
+    target-font: string,
+    size: string,
+    bytes: string,
+    state: RowState,
+    status: string,
+    attempts: string,
+    method: string,
+    verified: string,
+    error: string,
+}
+
+component FactBox inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> font;
+    in property <color> text-color: #cbd5e1;
+    in property <int> weight: 400;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: #172136;
+    background: #070a12;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+        alignment: start;
+        Label {
+            text: root.title;
+            color: #64748b;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+        }
+        // Can be selected and copied.
+        TextInput {
+            text: root.text;
+            read-only: true;
+            single-line: false;
+            wrap: char-wrap;
+            color: root.text-color;
+            selection-background-color: #2563eb;
+            selection-foreground-color: white;
+            font-size: 11px;
+            font-weight: root.weight;
+            font-family: root.font;
+            horizontal-alignment: Dir.rtl ? right : left;
+        }
+        @children
+    }
+}
+
+component Small inherits Text {
+    color: #64748b;
+    font-size: 10px;
+    font-family: Fonts.mono;
+    horizontal-alignment: Dir.rtl ? right : left;
+}
+
+export component FileProperties inherits Rectangle {
+    in property <FileFacts> file;
+    callback show-in-folder;
+    callback closed;
+
+    width: 512px;
+    height: content.preferred-height;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: #1e293b;
+    background: #0a0e1a;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #000000a0;
+    accessible-role: groupbox;
+    accessible-label: Say.t("Dosya Detayları & Özellikler", "File Details & Properties");
+    // Clicks between the elements are not for what lies below.
+    TouchArea { }
+    content := VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+        alignment: start;
+        Rectangle {
+            height: 46px;
+            Rectangle {
+                x: Dir.x(0px, self.width, parent.width);
+                y: 0px;
+                width: 32px;
+                height: 32px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #3b82f64d;
+                background: #10204a;
+                Icon { width: 16px; height: 16px; outline: Icons.info; stroke: #60a5fa; }
+            }
+            Label {
+                x: Dir.x(42px, self.width, parent.width);
+                y: -2px;
+                width: parent.width - 80px;
+                text: Say.t("Dosya Detayları & Özellikler", "File Details & Properties");
+                color: white;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            Label {
+                x: Dir.x(42px, self.width, parent.width);
+                y: 18px;
+                width: parent.width - 80px;
+                text: root.file.name;
+                font-family: root.file.name-font;
+                color: #94a3b8;
+                font-size: 11px;
+            }
+            Button {
+                x: Dir.x(parent.width - self.width, self.width, parent.width);
+                y: 0px;
+                inset: 6px;
+                icon-size: 16px;
+                radius: 8px;
+                tip: Say.t("Kapat", "Close");
+                outline: Icons.x;
+                color: transparent;
+                hover-color: #1e293b;
+                outline-color: transparent;
+                text-color: #94a3b8;
+                clicked => { root.closed(); }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
+        }
+        FactBox { title: Say.t("DOSYA ADI", "FILE NAME"); text: root.file.name; font: root.file.name-font; text-color: white; weight: 600; }
+        FactBox { title: Say.t("KAYNAK YOL", "SOURCE PATH"); text: root.file.source; font: root.file.source-font; }
+        FactBox { title: Say.t("HEDEF YOL", "DESTINATION PATH"); text: root.file.target; font: root.file.target-font; }
+        Line {
+            spacing: 8px;
+            cross-axis-alignment: stretch;
+            FactBox {
+                horizontal-stretch: 1;
+                preferred-width: 100px;
+                title: Say.t("BOYUT", "SIZE");
+                text: root.file.size;
+                font: Fonts.mono;
+                text-color: white;
+                weight: 700;
+                Small { text: root.file.bytes; }
+            }
+            FactBox {
+                horizontal-stretch: 1;
+                preferred-width: 100px;
+                title: Say.t("DURUM", "STATUS");
+                text: root.file.status;
+                weight: 700;
+                text-color: root.file.state == RowState.done ? #34d399 : root.file.state == RowState.failed ? #fb7185
+                    : root.file.state == RowState.skipped ? #fbbf24 : root.file.state == RowState.current ? #22d3ee : #94a3b8;
+                Small { text: root.file.attempts; }
+            }
+            FactBox {
+                horizontal-stretch: 1;
+                preferred-width: 100px;
+                title: Say.t("DOĞRULAMA", "VERIFICATION");
+                text: root.file.method;
+                font: Fonts.mono;
+                text-color: #34d399;
+                weight: 700;
+                Small { text: root.file.verified; }
+            }
+        }
+        if root.file.error != "": FactBox {
+            title: Say.t("HATA DETAYI", "ERROR DETAIL");
+            text: root.file.error;
+            text-color: #fda4af;
+            border-color: #88133780;
+            background: #1d0812;
+        }
+        Rectangle {
+            height: 42px;
+            Rectangle { y: 0px; height: 1px; background: #172136; }
+            close := Button {
+                x: Dir.x(parent.width - self.width, self.width, parent.width);
+                y: 13px;
+                icon-size: 0px;
+                inset: 16px;
+                text: Say.t("Kapat", "Close");
+                color: #2563eb;
+                hover-color: #3b82f6;
+                outline-color: transparent;
+                text-color: white;
+                clicked => { root.closed(); }
+            }
+            Button {
+                x: Dir.x(parent.width - close.width - self.width - 8px, self.width, parent.width);
+                y: 13px;
+                weight: 500;
+                text: Say.t("Gezginde Göster", "Show in Explorer");
+                outline: Icons.folder-open;
+                color: #141b2d;
+                hover-color: #1e293b;
+                outline-color: #334155;
+                clicked => { root.show-in-folder(); }
+            }
+        }
+    }
+}
+
+export enum UpdateStep { none, checking, up-to-date, available, downloading, installing, failed, download-failed }
+
+export struct AboutTexts {
+    title: string,
+    app: string,
+    version: string,
+    check: string,
+    up-to-date: string,
+    available: string,
+    download: string,
+    downloading: string,
+    installing: string,
+    retry: string,
+    close: string,
+}
+
+component Contact inherits Rectangle {
+    in property <string> text;
+    in property <string> outline;
+    in property <bool> link;
+    callback clicked;
+    private property <bool> hover;
+    width: words.preferred-width + 24px;
+    Icon {
+        x: Dir.x(0px, self.width, root.width);
+        width: 16px;
+        height: 16px;
+        outline: root.outline;
+        stroke: #818cf8;
+    }
+    words := Text {
+        x: Dir.x(24px, self.width, root.width);
+        text: root.text;
+        color: !root.link ? #d4d4d4 : root.hover ? #a5b4fc : #818cf8;
+        font-size: 12px;
+    }
+    if root.link: TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hover = self.has-hover; }
+    }
+}
+
+export component About inherits Rectangle {
+    in property <AboutTexts> texts;
+    in property <UpdateStep> step;
+    in property <string> new-version;
+    in property <string> notes;
+    in property <string> error;
+    in property <int> percent;
+    /// Version that was downloaded in the background and waits for the app to close.
+    in property <string> staged;
+    callback mail;
+    callback check;
+    callback download;
+    callback install-staged;
+    callback closed;
+
+    private property <bool> busy: root.step == UpdateStep.checking || root.step == UpdateStep.downloading || root.step == UpdateStep.installing;
+
+    width: 420px;
+    height: content.preferred-height;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: #404040;
+    background: #171717;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #000000a0;
+    accessible-role: groupbox;
+    accessible-label: root.texts.title;
+    TouchArea { }
+
+    content := VerticalLayout {
+        alignment: start;
+        Rectangle {
+            height: 53px;
+            Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: 51px;
+                border-top-left-radius: 15px;
+                border-top-right-radius: 15px;
+                background: #0d0d0d;
+            }
+            Text {
+                x: Dir.x(20px, self.width, parent.width);
+                text: root.texts.title;
+                color: #f5f5f5;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            Button {
+                x: Dir.x(parent.width - self.width - 18px, self.width, parent.width);
+                inset: 6px;
+                icon-size: 16px;
+                radius: 6px;
+                tip: root.texts.close;
+                outline: Icons.x;
+                color: transparent;
+                hover-color: #262626;
+                outline-color: transparent;
+                text-color: #a3a3a3;
+                clicked => { root.closed(); }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: #262626; }
+        }
+        VerticalLayout {
+            padding: 24px;
+            Rectangle {
+                height: 72px;
+                Rectangle {
+                    width: 72px;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: #404040;
+                    background: #0a0a0a;
+                    Image { width: 62px; height: 62px; source: @image-url("../icons/128x128.png"); }
+                }
+            }
+            Rectangle { height: 12px; }
+            Text { horizontal-alignment: center; text: root.texts.app; color: #f5f5f5; font-size: 18px; font-weight: 700; }
+            Rectangle { height: 2px; }
+            Text { horizontal-alignment: center; text: root.texts.version; color: #a3a3a3; font-size: 12px; }
+            Rectangle { height: 16px; }
+            Rectangle {
+                height: 24px;
+                Contact { text: "DeepNode Studios"; outline: Icons.user; }
+            }
+            Rectangle {
+                height: 24px;
+                Contact { text: "deepnodestudios@gmail.com"; outline: Icons.mail; link: true; clicked => { root.mail(); } }
+            }
+            Rectangle { height: 14px; }
+            Rectangle { height: 1px; background: #262626; }
+            Rectangle { height: 16px; }
+            Rectangle {
+                height: 34px;
+                Button {
+                    height: 34px;
+                    inset: 16px;
+                    radius: 8px;
+                    weight: 500;
+                    enabled: !root.busy;
+                    opacity: root.busy ? 0.6 : 1;
+                    text: root.texts.check;
+                    outline: Icons.refresh;
+                    color: #262626;
+                    hover-color: #363636;
+                    outline-color: #404040;
+                    text-color: #e5e5e5;
+                    clicked => { root.check(); }
+                }
+            }
+            if root.staged != "" && root.step != UpdateStep.available && root.step != UpdateStep.downloading && root.step != UpdateStep.download-failed: VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: #4338ca80;
+                    background: #1e1b4b66;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Label {
+                            text: Say.t("Güncelleme Hazır", "Update Ready") + " (v" + root.staged + ")";
+                            color: #a5b4fc;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: Say.t("Yeni sürüm arka planda sessizce indirildi. Uygulama kapatıldığında veya bir sonraki kopyalama işleminde otomatik olarak uygulanacaktır.", "The update was downloaded silently in the background. It will be applied automatically when the app closes or on the next copy task.");
+                            color: #a3a3a3;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-alignment: Dir.rtl ? right : left;
+                        }
+                        Rectangle {
+                            height: 30px;
+                            Button {
+                                width: parent.width;
+                                height: 30px;
+                                radius: 8px;
+                                weight: 500;
+                                enabled: root.step != UpdateStep.installing;
+                                text: root.step == UpdateStep.installing ? Say.t("Uygulanıyor...", "Applying...") : Say.t("Şimdi Yeniden Başlat ve Güncelle", "Restart & Update Now");
+                                outline: Icons.refresh;
+                                color: #4f46e5;
+                                hover-color: #6366f1;
+                                outline-color: transparent;
+                                text-color: white;
+                                clicked => { root.install-staged(); }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.step == UpdateStep.up-to-date && root.staged == "": VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    height: 30px;
+                    Badge {
+                        height: 30px;
+                        border-radius: 8px;
+                        text-size: 12px;
+                        tone: #34d399;
+                        outline: Icons.done;
+                        text: root.texts.up-to-date;
+                    }
+                }
+            }
+            if root.step == UpdateStep.available || root.step == UpdateStep.downloading || root.step == UpdateStep.download-failed || (root.step == UpdateStep.installing && root.staged == ""): VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #3730a399;
+                    background: #0a0a0a;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        Rectangle {
+                            height: 16px;
+                            Text { x: Dir.x(0px, self.width, parent.width); text: root.texts.available; color: #e5e5e5; font-size: 12px; font-weight: 600; }
+                            Text { x: Dir.x(parent.width - self.width, self.width, parent.width); text: root.new-version; color: #818cf8; font-size: 12px; font-weight: 700; font-family: Fonts.mono; }
+                        }
+                        if root.notes != "": Rectangle {
+                            height: 96px;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #262626;
+                            background: #171717;
+                            ScrollArea {
+                                x: 8px;
+                                y: 6px;
+                                width: parent.width - 12px;
+                                height: parent.height - 12px;
+                                content-height: notes.preferred-height;
+                                notes := Text {
+                                    y: 0px;
+                                    width: parent.width - 12px;
+                                    height: self.preferred-height;
+                                    text: root.notes;
+                                    color: #a3a3a3;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if root.step == UpdateStep.available: Rectangle {
+                            height: 34px;
+                            Button {
+                                width: parent.width;
+                                height: 34px;
+                                radius: 8px;
+                                weight: 500;
+                                icon-size: 16px;
+                                text: root.texts.download;
+                                outline: Icons.download;
+                                color: #4f46e5;
+                                hover-color: #6366f1;
+                                outline-color: transparent;
+                                text-color: white;
+                                clicked => { root.download(); }
+                            }
+                        }
+                        if root.step == UpdateStep.downloading: VerticalLayout {
+                            spacing: 6px;
+                            Text { text: root.texts.downloading; color: #d4d4d4; font-size: 11px; horizontal-alignment: Dir.rtl ? right : left; }
+                            Rectangle {
+                                height: 8px;
+                                border-radius: 4px;
+                                background: #262626;
+                                Rectangle {
+                                    x: Dir.x(0px, self.width, parent.width);
+                                    width: parent.width * clamp(root.percent / 100, 0, 1);
+                                    border-radius: 4px;
+                                    background: @linear-gradient(90deg, #6366f1 0%, #22d3ee 100%);
+                                }
+                            }
+                        }
+                        if root.step == UpdateStep.installing: Text {
+                            horizontal-alignment: center;
+                            text: root.texts.installing;
+                            color: #fbbf24;
+                            font-size: 12px;
+                            font-weight: 500;
+                        }
+                        if root.step == UpdateStep.download-failed: VerticalLayout {
+                            spacing: 6px;
+                            Text { text: root.error; color: #fb7185; font-size: 12px; wrap: word-wrap; }
+                            Rectangle {
+                                height: 28px;
+                                Button {
+                                    width: parent.width;
+                                    icon-size: 0px;
+                                    radius: 4px;
+                                    weight: 500;
+                                    text: root.texts.retry;
+                                    color: #262626;
+                                    hover-color: #404040;
+                                    outline-color: transparent;
+                                    clicked => { root.download(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.step == UpdateStep.failed: VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #88133780;
+                    background: #1d0812;
+                    VerticalLayout {
+                        padding: 8px;
+                        Text { horizontal-alignment: center; text: root.error; color: #fb7185; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 53px;
+            Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: 51px;
+                border-bottom-left-radius: 15px;
+                border-bottom-right-radius: 15px;
+                background: #0d0d0d;
+            }
+            Rectangle { y: 0px; height: 1px; background: #262626; }
+            Button {
+                x: Dir.x(parent.width - self.width - 20px, self.width, parent.width);
+                icon-size: 0px;
+                inset: 20px;
+                radius: 8px;
+                text: root.texts.close;
+                color: #4f46e5;
+                hover-color: #6366f1;
+                outline-color: transparent;
+                text-color: white;
+                clicked => { root.closed(); }
+            }
+        }
+    }
+}

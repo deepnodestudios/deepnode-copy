@@ -2,8 +2,11 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, SHGetKnownFolderItem,
+    FOLDERID_Downloads, FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 
 struct ComScope(bool);
@@ -114,4 +117,43 @@ pub fn pick_folder(parent_hwnd_raw: Option<isize>) -> Result<Option<String>, Str
     handle
         .join()
         .unwrap_or_else(|_| Err("Folder dialog thread panicked".to_string()))
+}
+
+/// Asks where to save a file, starting in the user's downloads. `None` when the user cancels.
+pub fn save_file(parent_hwnd_raw: Option<isize>, name: &str, extension: &str) -> Result<Option<String>, String> {
+    let kind = HSTRING::from(format!("{} (*.{extension})", extension.to_uppercase()));
+    let pattern = HSTRING::from(format!("*.{extension}"));
+    let (name, extension) = (HSTRING::from(name), HSTRING::from(extension));
+    let handle = std::thread::Builder::new()
+        .name("deepnode-save-dialog".to_string())
+        .spawn(move || {
+            let _com = ComScope::new();
+            let ask = || -> windows::core::Result<Option<String>> {
+                unsafe {
+                    let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+                    dialog.SetFileName(&name)?;
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(kind.as_ptr()),
+                        pszSpec: PCWSTR(pattern.as_ptr()),
+                    }])?;
+                    dialog.SetDefaultExtension(&extension)?;
+                    if let Ok(downloads) =
+                        SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
+                    {
+                        dialog.SetDefaultFolder(&downloads)?;
+                    }
+                    let parent = parent_hwnd_raw.map(|h| HWND(h as *mut _)).unwrap_or_default();
+                    if dialog.Show(parent).is_err() {
+                        return Ok(None);
+                    }
+                    let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    let text = path.to_string();
+                    CoTaskMemFree(Some(path.as_ptr() as _));
+                    Ok(text.ok())
+                }
+            };
+            ask().map_err(|e| e.to_string())
+        })
+        .map_err(|e| e.to_string())?;
+    handle.join().unwrap_or_else(|_| Err("Save dialog thread panicked".to_string()))
 }

@@ -1,0 +1,902 @@
+// The page with earlier transfers: on one side the list, on the other the chosen one with its files.
+
+import { Button, Dir, Fonts, Icon } from "common.slint";
+import { Icons } from "icons.slint";
+import { FileKind } from "queue.slint";
+import { Badge, Label, Line, ListView, Say, TextField } from "widgets.slint";
+
+export enum Outcome { completed, failed, canceled, skipped, other }
+
+export struct SessionRow {
+    selected: bool,
+    moved: bool,
+    outcome: Outcome,
+    /// Of an outcome this page does not know.
+    outcome-text: string,
+    date: string,
+    destination: string,
+    destination-font: string,
+    summary: string,
+    speed: string,
+}
+
+export struct HistoryFileRow {
+    file-kind: FileKind,
+    name: string,
+    name-font: string,
+    path: string,
+    path-font: string,
+    size: string,
+    outcome: Outcome,
+    outcome-text: string,
+    hash: string,
+    /// Its hash is on the clipboard since a moment.
+    copied: bool,
+    error: string,
+}
+
+export struct SessionTexts {
+    moved: bool,
+    outcome: Outcome,
+    outcome-text: string,
+    date: string,
+    id: string,
+    destination: string,
+    destination-font: string,
+    source: string,
+    source-font: string,
+    size: string,
+    completed: string,
+    total: string,
+    failed: string,
+    speed: string,
+    /// How many files the filters show.
+    all: int,
+    done: int,
+    errors: int,
+    skipped: int,
+}
+
+global Outcomes {
+    pure public function color(outcome: Outcome) -> color {
+        outcome == Outcome.completed ? #34d399 : outcome == Outcome.failed ? #fb7185
+            : outcome == Outcome.canceled || outcome == Outcome.skipped ? #fbbf24 : #94a3b8
+    }
+    pure public function icon(outcome: Outcome) -> string {
+        outcome == Outcome.completed ? Icons.done : outcome == Outcome.failed ? Icons.failed
+            : outcome == Outcome.canceled || outcome == Outcome.skipped ? Icons.warning : ""
+    }
+}
+
+component OutcomeBadge inherits Badge {
+    in property <Outcome> outcome;
+    in property <string> other;
+    tone: Outcomes.color(root.outcome);
+    outline: Outcomes.icon(root.outcome);
+    text: root.outcome == Outcome.completed ? Say.t("Tamamlandı", "Completed")
+        : root.outcome == Outcome.failed ? Say.t("Hata Var", "Failed")
+        : root.outcome == Outcome.canceled ? Say.t("İptal Edildi", "Canceled")
+        : root.outcome == Outcome.skipped ? Say.t("Atlandı", "Skipped")
+        : root.other;
+}
+
+component ModeTag inherits Rectangle {
+    in property <bool> moved;
+    width: tag.preferred-width + 12px;
+    height: 18px;
+    border-radius: 4px;
+    background: root.moved ? #a855f733 : #3b82f633;
+    tag := Text {
+        text: root.moved ? "MOVE" : "COPY";
+        color: root.moved ? #d8b4fe : #93c5fd;
+        font-size: 9px;
+        font-weight: 700;
+    }
+}
+
+component SearchBox inherits Rectangle {
+    in-out property <string> text <=> field.text;
+    in property <string> placeholder;
+    callback edited(string);
+    height: 30px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: field.active ? #3b82f6b3 : #1c2a47;
+    background: #0d1527;
+    Icon {
+        x: Dir.x(10px, self.width, root.width);
+        width: 13px;
+        height: 13px;
+        outline: Icons.search;
+        stroke: #64748b;
+    }
+    field := TextField {
+        x: Dir.x(32px, self.width, root.width);
+        width: root.width - 42px;
+        height: 24px;
+        label: root.placeholder;
+        placeholder: root.placeholder;
+        edited(text) => { root.edited(text); }
+    }
+}
+
+component IconButton inherits Button {
+    height: 24px;
+    icon-size: 14px;
+    inset: 4px;
+    radius: 6px;
+    color: transparent;
+    hover-color: #1e293b;
+    outline-color: transparent;
+    text-color: #94a3b8;
+}
+
+component Session inherits Rectangle {
+    in property <SessionRow> info;
+    callback chosen;
+    callback delete;
+
+    height: 92px;
+    background: root.info.selected ? #10204a : touch.has-hover || delete-button.hovered ? #111a30 : transparent;
+    accessible-role: list-item;
+    accessible-label: root.info.date + " " + root.info.destination;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.info.selected;
+    accessible-action-default => { root.chosen(); }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.chosen(); }
+    }
+    Rectangle {
+        x: Dir.x(0px, self.width, root.width);
+        width: 4px;
+        background: root.info.selected ? #3b82f6 : transparent;
+    }
+    tag := ModeTag {
+        x: Dir.x(16px, self.width, root.width);
+        y: 13px;
+        moved: root.info.moved;
+    }
+    OutcomeBadge {
+        x: Dir.x(22px + tag.width, self.width, root.width);
+        y: 12px;
+        outcome: root.info.outcome;
+        other: root.info.outcome-text;
+    }
+    Text {
+        x: Dir.x(root.width - self.width - 35px, self.width, root.width);
+        y: 22px - self.height / 2;
+        text: root.info.date;
+        color: #64748b;
+        font-size: 10px;
+        font-family: Fonts.mono;
+    }
+    delete-button := IconButton {
+        out property <bool> hovered: false;
+        x: Dir.x(root.width - self.width - 9px, self.width, root.width);
+        y: 10px;
+        opacity: touch.has-hover || self.has-focus || root.info.selected ? 1 : 0;
+        tip: Say.t("Bu kaydı sil", "Delete record");
+        outline: Icons.trash;
+        icon-size: 13px;
+        hover-color: #4c0f2699;
+        text-color: #64748b;
+        hover-text-color: #fb7185;
+        clicked => { root.delete(); }
+    }
+    Icon {
+        x: Dir.x(16px, self.width, root.width);
+        y: 40px;
+        width: 14px;
+        height: 14px;
+        outline: Icons.folder;
+        stroke: #60a5fa;
+    }
+    Label {
+        x: Dir.x(36px, self.width, root.width);
+        y: 47px - self.height / 2;
+        width: root.width - 54px;
+        text: root.info.destination == "" ? Say.t("Hedefsiz", "No target") : root.info.destination;
+        tip: root.info.destination;
+        font-family: root.info.destination-font;
+        color: #e2e8f0;
+        font-size: 12px;
+        font-weight: 600;
+    }
+    Text {
+        x: Dir.x(16px, self.width, root.width);
+        y: 72px - self.height / 2;
+        text: root.info.summary;
+        color: #94a3b8;
+        font-size: 11px;
+        font-family: Fonts.mono;
+    }
+    Text {
+        x: Dir.x(root.width - self.width - 18px, self.width, root.width);
+        y: 72px - self.height / 2;
+        text: root.info.speed;
+        color: #22d3ee;
+        font-size: 11px;
+        font-weight: 600;
+        font-family: Fonts.mono;
+    }
+    Rectangle { y: root.height - 1px; height: 1px; background: #17213680; }
+}
+
+component FileColumns inherits Rectangle {
+    private property <length> usable: root.width - 32px;
+    out property <length> size-end: 16px + root.usable * 0.56;
+    out property <length> outcome-start: 16px + root.usable * 0.60;
+    out property <length> end: root.width - 16px;
+}
+
+component HistoryFile inherits FileColumns {
+    in property <HistoryFileRow> info;
+    callback show-file;
+    callback copy-hash;
+
+    private property <bool> over: touch.has-hover || link.has-hover;
+    height: root.info.error == "" ? 45px : 60px;
+    background: root.over ? #111a30 : transparent;
+    accessible-role: list-item;
+    accessible-label: root.info.name;
+    accessible-action-default => { root.show-file(); }
+
+    touch := TouchArea { }
+    Icon {
+        x: Dir.x(16px, self.width, root.width);
+        width: 15px;
+        height: 15px;
+        outline: root.info.file-kind == FileKind.archive ? Icons.file-archive
+            : root.info.file-kind == FileKind.video ? Icons.file-video
+            : root.info.file-kind == FileKind.code ? Icons.file-code
+            : root.info.file-kind == FileKind.table ? Icons.file-table
+            : Icons.file-text;
+        stroke: root.info.file-kind == FileKind.archive ? #38bdf8
+            : root.info.file-kind == FileKind.video ? #fbbf24
+            : root.info.file-kind == FileKind.code ? #34d399
+            : root.info.file-kind == FileKind.table ? #10b981
+            : #94a3b8;
+    }
+    name := Label {
+        x: Dir.x(39px, self.width, root.width);
+        y: 7px;
+        width: min(self.preferred-width, size.at - 51px);
+        text: root.info.name;
+        tip: root.info.path;
+        font-family: root.info.name-font;
+        color: link.has-hover ? #60a5fa : #e2e8f0;
+        font-size: 12px;
+        font-weight: 500;
+        link := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.show-file(); }
+        }
+    }
+    Label {
+        x: Dir.x(39px, self.width, root.width);
+        y: 24px;
+        width: size.at - 51px;
+        text: root.info.path;
+        font-family: root.info.path-font;
+        color: #64748b;
+        font-size: 10px;
+    }
+    if root.info.error != "": Label {
+        x: Dir.x(39px, self.width, root.width);
+        y: 39px;
+        width: root.end - 39px;
+        text: root.info.error;
+        tip: root.info.error;
+        color: #fb7185;
+        font-size: 10px;
+    }
+    size := Text {
+        private property <length> at: root.size-end - self.preferred-width;
+        x: Dir.x(self.at, self.preferred-width, root.width);
+        text: root.info.size;
+        color: #cbd5e1;
+        font-size: 12px;
+        font-family: Fonts.mono;
+    }
+    Icon {
+        x: Dir.x(root.outcome-start, self.width, root.width);
+        width: 14px;
+        height: 14px;
+        visible: self.outline != "";
+        outline: Outcomes.icon(root.info.outcome);
+        stroke: Outcomes.color(root.info.outcome);
+    }
+    Text {
+        x: Dir.x(root.outcome-start + 18px, self.width, root.width);
+        text: root.info.outcome == Outcome.completed ? Say.t("Başarılı", "Success")
+            : root.info.outcome == Outcome.failed ? Say.t("Hata", "Failed")
+            : root.info.outcome == Outcome.skipped ? Say.t("Atlandı", "Skipped")
+            : root.info.outcome == Outcome.canceled ? Say.t("İptal", "Canceled")
+            : root.info.outcome-text;
+        color: Outcomes.color(root.info.outcome);
+        font-size: 11px;
+        font-weight: 600;
+    }
+    if root.info.hash == "": Text {
+        x: Dir.x(root.end - self.width, self.width, root.width);
+        text: "-";
+        color: #475569;
+        font-size: 11px;
+    }
+    if root.info.hash != "": hash := TouchArea {
+        x: Dir.x(root.end - self.width, self.width, root.width);
+        width: min(hash-text.preferred-width + 30px, root.end - root.outcome-start - 78px);
+        height: 20px;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: Say.t("Sağlamayı kopyala", "Copy checksum") + " " + root.info.hash;
+        accessible-action-default => { root.copy-hash(); }
+        clicked => { root.copy-hash(); }
+        Rectangle {
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: #3b82f633;
+            background: hash.has-hover ? #3b82f633 : #3b82f61a;
+        }
+        hash-text := Label {
+            x: 8px;
+            width: parent.width - 30px;
+            text: root.info.hash;
+            tip: root.info.hash;
+            color: hash.has-hover ? #67e8f9 : #22d3ee;
+            font-size: 11px;
+            font-family: Fonts.mono;
+        }
+        Icon {
+            x: parent.width - self.width - 6px;
+            width: 12px;
+            height: 12px;
+            outline: root.info.copied ? Icons.check : Icons.copy;
+            stroke: root.info.copied ? #34d399 : #94a3b8;
+        }
+    }
+    Rectangle { y: root.height - 1px; height: 1px; background: #17213666; }
+}
+
+component Fact inherits Rectangle {
+    in property <string> title;
+    horizontal-stretch: 1;
+    preferred-width: 80px;
+    height: 56px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: #19243f;
+    background: #0a0f21;
+    Label {
+        x: 10px;
+        y: 10px;
+        width: parent.width - 20px;
+        text: root.title;
+        tip: root.title;
+        color: #64748b;
+        font-size: 10px;
+        font-weight: 700;
+    }
+    @children
+}
+
+component FactValue inherits Text {
+    y: 29px;
+    font-size: 13px;
+    font-weight: 700;
+    font-family: Fonts.mono;
+}
+
+component Place inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> font;
+    in property <bool> can-open;
+    callback open;
+    horizontal-stretch: 1;
+    preferred-width: 100px;
+    height: 38px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: #17223b;
+    background: #070b16;
+    title := Text {
+        x: Dir.x(11px, self.width, root.width);
+        text: root.title;
+        color: #64748b;
+        font-size: 10px;
+        font-weight: 700;
+    }
+    Label {
+        x: Dir.x(19px + title.width, self.width, root.width);
+        width: root.width - title.width - (root.can-open ? 54px : 30px);
+        text: root.text;
+        tip: root.text;
+        font-family: root.font;
+        color: #e2e8f0;
+        font-size: 12px;
+    }
+    if root.can-open: IconButton {
+        x: Dir.x(root.width - self.width - 8px, self.width, root.width);
+        tip: Say.t("Klasörü Aç", "Open Folder");
+        outline: Icons.folder-open;
+        hover-text-color: #60a5fa;
+        clicked => { root.open(); }
+    }
+}
+
+component Pill inherits Button {
+    in property <bool> active;
+    in property <color> tone: #2563eb;
+    height: 26px;
+    inset: 10px;
+    icon-size: 0px;
+    radius: 8px;
+    color: root.active ? root.tone : transparent;
+    hover-color: root.active ? root.tone : #1e293b;
+    outline-color: transparent;
+    text-color: root.active ? white : #94a3b8;
+    hover-text-color: white;
+}
+
+component Tool inherits Button {
+    inset: 9px;
+    radius: 12px;
+    weight: 500;
+    color: #1e293b;
+    hover-color: #334155;
+    outline-color: #334155;
+}
+
+export component HistoryPage inherits Rectangle {
+    in property <[SessionRow]> sessions;
+    in property <int> session-count;
+    in property <bool> loading;
+    in property <bool> has-session;
+    in property <SessionTexts> session;
+    in property <[HistoryFileRow]> files;
+    in property <int> filter;
+    /// "Clear" was pressed and has to be confirmed.
+    in-out property <bool> confirming;
+    in-out property <string> search;
+    in-out property <string> file-search;
+
+    callback search-edited(string);
+    callback file-search-edited(string);
+    callback choose(int);
+    callback delete(int);
+    callback delete-current;
+    callback clear;
+    callback run-again(/* only the failed files */ bool);
+    callback export(string);
+    callback open-destination;
+    callback set-filter(int);
+    callback show-file(int);
+    callback copy-hash(int);
+
+    private property <length> list-width: clamp(root.width * 0.45, 330px, 384px);
+
+    // The transfers
+    Rectangle {
+        x: Dir.x(0px, self.width, root.width);
+        width: root.list-width;
+        background: #090e1c;
+        VerticalLayout {
+            Rectangle {
+                height: 85px;
+                Icon {
+                    x: Dir.x(14px, self.width, parent.width);
+                    y: 15px;
+                    width: 16px;
+                    height: 16px;
+                    outline: Icons.clock;
+                    stroke: #60a5fa;
+                }
+                title := Text {
+                    x: Dir.x(38px, self.width, parent.width);
+                    y: 23px - self.height / 2;
+                    text: Say.t("AKTARIM GEÇMİŞİ", "TRANSFER HISTORY");
+                    color: #e2e8f0;
+                    font-size: 12px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                }
+                Rectangle {
+                    x: Dir.x(46px + title.width, self.width, parent.width);
+                    y: 23px - self.height / 2;
+                    width: number.preferred-width + 12px;
+                    height: 16px;
+                    border-radius: 6px;
+                    background: #3b82f633;
+                    number := Text {
+                        text: root.session-count;
+                        color: #93c5fd;
+                        font-size: 10px;
+                        font-family: Fonts.mono;
+                    }
+                }
+                if root.session-count > 0: Button {
+                    x: Dir.x(parent.width - self.width - 8px, self.width, parent.width);
+                    y: 11px;
+                    height: 24px;
+                    inset: 6px;
+                    icon-size: 12px;
+                    radius: 6px;
+                    weight: 400;
+                    text: Say.t("Temizle", "Clear");
+                    tip: Say.t("Tüm geçmişi temizle", "Clear all history");
+                    outline: Icons.trash;
+                    color: transparent;
+                    hover-color: #2a0d1c;
+                    outline-color: transparent;
+                    text-color: #94a3b8;
+                    hover-text-color: #fb7185;
+                    clicked => { root.confirming = true; }
+                }
+                SearchBox {
+                    x: 14px;
+                    y: 41px;
+                    width: parent.width - 28px;
+                    text <=> root.search;
+                    placeholder: Say.t("Geçmişte ara (hedef, kaynak)...", "Search history...");
+                    edited(text) => { root.search-edited(text); }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
+            }
+            if root.confirming: Rectangle {
+                height: 82px;
+                background: #2a0d1c;
+                Text {
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
+                    text: Say.t("Tüm aktarım geçmişi kalıcı olarak silinecek. Emin misiniz?", "All transfer history will be deleted. Are you sure?");
+                    color: #fecdd3;
+                    font-size: 12px;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    horizontal-alignment: Dir.rtl ? right : left;
+                }
+                yes := Button {
+                    x: Dir.x(parent.width - self.width - 12px, self.width, parent.width);
+                    y: 46px;
+                    height: 26px;
+                    inset: 10px;
+                    icon-size: 0px;
+                    radius: 6px;
+                    text: Say.t("Evet, Temizle", "Yes, Clear");
+                    color: #e11d48;
+                    hover-color: #f43f5e;
+                    outline-color: transparent;
+                    text-color: white;
+                    clicked => { root.clear(); }
+                }
+                Button {
+                    x: Dir.x(parent.width - yes.width - self.width - 20px, self.width, parent.width);
+                    y: 46px;
+                    height: 26px;
+                    inset: 10px;
+                    icon-size: 0px;
+                    radius: 6px;
+                    weight: 400;
+                    text: Say.t("Vazgeç", "Cancel");
+                    color: transparent;
+                    hover-color: #1e293b;
+                    outline-color: transparent;
+                    text-color: #cbd5e1;
+                    clicked => { root.confirming = false; }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: #9f123980; }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if root.session-count > 0: ListView {
+                    for row[i] in root.sessions: Session {
+                        width: parent.visible-width;
+                        info: row;
+                        chosen => { root.choose(i); }
+                        delete => { root.delete(i); }
+                    }
+                }
+                if root.session-count == 0: VerticalLayout {
+                    padding: 32px;
+                    spacing: 10px;
+                    alignment: start;
+                    Rectangle {
+                        height: 32px;
+                        Icon { width: 32px; height: 32px; outline: Icons.clock; stroke: #475569; }
+                    }
+                    Text {
+                        horizontal-alignment: center;
+                        text: root.loading ? Say.t("Geçmiş yükleniyor...", "Loading history...") : Say.t("Henüz kayıtlı aktarım yok", "No transfer history found");
+                        color: #94a3b8;
+                        font-size: 12px;
+                        font-weight: 500;
+                    }
+                    if !root.loading: Text {
+                        horizontal-alignment: center;
+                        text: Say.t("Gerçekleştirilen dosya kopyalama ve taşıma işlemleri otomatik olarak burada arşivlenir.", "Completed copy and move operations are automatically archived here.");
+                        color: #64748b;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        Rectangle { x: Dir.x(parent.width - 1px, 1px, parent.width); width: 1px; background: #172136; }
+    }
+
+    // The chosen one
+    Rectangle {
+        x: Dir.x(root.list-width, self.width, root.width);
+        width: root.width - root.list-width;
+        if !root.has-session: VerticalLayout {
+            padding: 24px;
+            spacing: 10px;
+            alignment: center;
+            Rectangle {
+                height: 48px;
+                Icon { width: 48px; height: 48px; outline: Icons.clock; stroke: #334155; }
+            }
+            Text {
+                horizontal-alignment: center;
+                text: Say.t("Bir aktarım oturumu seçin", "Select a transfer session");
+                color: #94a3b8;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            Text {
+                horizontal-alignment: center;
+                text: Say.t("Geçmiş aktarımların dosyalarını, kriptografik xxHash3 doğrulamalarını inceleyebilir veya HTML/CSV raporu alabilirsiniz.", "Review past transferred files, cryptographic xxHash3 verification, or generate HTML/CSV reports.");
+                color: #64748b;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.has-session: VerticalLayout {
+            Rectangle {
+                height: head.preferred-height;
+                background: #0b1021;
+                head := VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    alignment: start;
+                    Rectangle {
+                        height: 40px;
+                        date := Text {
+                            x: Dir.x(0px, self.width, parent.width);
+                            y: 0px;
+                            text: root.session.date;
+                            color: white;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        mode := ModeTag {
+                            x: Dir.x(date.width + 8px, self.width, parent.width);
+                            y: 1px;
+                            moved: root.session.moved;
+                        }
+                        OutcomeBadge {
+                            x: Dir.x(date.width + mode.width + 14px, self.width, parent.width);
+                            y: 0px;
+                            outcome: root.session.outcome;
+                            other: root.session.outcome-text;
+                        }
+                        Label {
+                            x: Dir.x(0px, self.width, parent.width);
+                            y: 24px;
+                            width: parent.width;
+                            text: "ID: " + root.session.id;
+                            color: #94a3b8;
+                            font-size: 11px;
+                            font-family: Fonts.mono;
+                        }
+                    }
+                    // One below the other where there is no room side by side.
+                    actions := Rectangle {
+                        private property <bool> wide: self.width > 560px;
+                        height: self.wide ? 28px : 62px;
+                        Line {
+                            y: 0px;
+                            height: 28px;
+                            alignment: start;
+                            spacing: 6px;
+                            Button {
+                                text: Say.t("Tekrar Kopyala", "Rerun Transfer");
+                                tip: Say.t("Bu dosyaları tekrar kopyalamak üzere kuyruğa al", "Load files back into transfer queue");
+                                inset: 11px;
+                                outline: Icons.rerun;
+                                color: #2563eb;
+                                hover-color: #3b82f6;
+                                outline-color: transparent;
+                                text-color: white;
+                                clicked => { root.run-again(false); }
+                            }
+                            if root.session.errors > 0: Button {
+                                text: Say.t("Hatalıları Tekrarla", "Retry Failed");
+                                tip: Say.t("Yalnızca başarısız dosyaları kuyruğa al", "Retry only failed items");
+                                inset: 11px;
+                                outline: Icons.refresh;
+                                color: #e11d48;
+                                hover-color: #f43f5e;
+                                outline-color: transparent;
+                                text-color: white;
+                                clicked => { root.run-again(true); }
+                            }
+                        }
+                        Line {
+                            y: actions.wide ? 0px : 34px;
+                            height: 28px;
+                            alignment: actions.wide ? end : start;
+                            spacing: 6px;
+                            Tool {
+                                text: "HTML";
+                                tip: Say.t("HTML raporu olarak kaydet", "Save as HTML report");
+                                outline: Icons.file-text;
+                                clicked => { root.export("html"); }
+                            }
+                            Tool {
+                                text: "CSV";
+                                tip: Say.t("CSV tablosu olarak kaydet", "Save as CSV spreadsheet");
+                                outline: Icons.file-table;
+                                clicked => { root.export("csv"); }
+                            }
+                            Tool {
+                                text: ".xxh3";
+                                tip: Say.t("xxHash3 sağlama listesi olarak kaydet (.xxh3)", "Save as xxHash3 checklist (.xxh3)");
+                                outline: Icons.shield-check;
+                                clicked => { root.export("checksum"); }
+                            }
+                            Tool {
+                                width: 30px;
+                                inset: 7px;
+                                tip: Say.t("Bu kaydı sil", "Delete record");
+                                outline: Icons.trash;
+                                hover-color: #4c0f26;
+                                text-color: #94a3b8;
+                                hover-text-color: #fb7185;
+                                clicked => { root.delete-current(); }
+                            }
+                        }
+                    }
+                    Line {
+                        height: 38px;
+                        spacing: 8px;
+                        Place {
+                            title: Say.t("HEDEF:", "DEST:");
+                            text: root.session.destination == "" ? "-" : root.session.destination;
+                            font: root.session.destination-font;
+                            can-open: root.session.destination != "";
+                            open => { root.open-destination(); }
+                        }
+                        Place {
+                            title: Say.t("KAYNAK:", "SOURCE:");
+                            text: root.session.source == "" ? "-" : root.session.source;
+                            font: root.session.source-font;
+                        }
+                    }
+                    Line {
+                        height: 56px;
+                        spacing: 8px;
+                        Fact {
+                            title: Say.t("BOYUT", "SIZE");
+                            FactValue { x: Dir.x(10px, self.width, parent.width); text: root.session.size; color: white; }
+                        }
+                        Fact {
+                            title: Say.t("DOSYA", "FILES");
+                            // Numbers read from left to right in every language.
+                            numbers := Rectangle {
+                                x: Dir.x(10px, self.width, parent.width);
+                                width: completed.width + total.width;
+                                completed := FactValue { x: 0px; text: root.session.completed; color: #34d399; }
+                                total := FactValue { x: completed.width; text: root.session.total; color: #cbd5e1; }
+                            }
+                            FactValue { x: Dir.x(14px + numbers.width, self.width, parent.width); text: root.session.failed; color: #fb7185; font-size: 11px; y: 31px; }
+                        }
+                        Fact {
+                            title: Say.t("ORT. HIZ", "AVG. SPEED");
+                            FactValue { x: Dir.x(10px, self.width, parent.width); text: root.session.speed; color: #22d3ee; }
+                        }
+                        Fact {
+                            title: Say.t("SAĞLAMA", "INTEGRITY");
+                            Icon {
+                                x: Dir.x(10px, self.width, parent.width);
+                                y: 31px;
+                                width: 13px;
+                                height: 13px;
+                                outline: Icons.shield-check;
+                                stroke: #34d399;
+                            }
+                            FactValue { x: Dir.x(27px, self.width, parent.width); text: "xxHash3"; color: #34d399; }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: #172136; }
+            Rectangle {
+                private property <bool> wide: self.width > 620px;
+                height: self.wide ? 48px : 82px;
+                background: #080d1a;
+                SearchBox {
+                    x: Dir.x(parent.wide ? parent.width - self.width - 10px : 10px, self.width, parent.width);
+                    y: parent.wide ? 10px : 44px;
+                    width: parent.wide ? 240px : parent.width - 20px;
+                    height: 28px;
+                    text <=> root.file-search;
+                    placeholder: Say.t("Dosyalar içinde ara...", "Filter files...");
+                    edited(text) => { root.file-search-edited(text); }
+                }
+                Line {
+                    x: 10px;
+                    y: 11px;
+                    width: parent.width - 20px;
+                    height: 26px;
+                    alignment: start;
+                    spacing: 4px;
+                    Pill {
+                        text: Say.t("Tümü", "All") + " (" + root.session.all + ")";
+                        active: root.filter == 0;
+                        clicked => { root.set-filter(0); }
+                    }
+                    Pill {
+                        text: Say.t("Tamamlanan", "Completed") + " (" + root.session.done + ")";
+                        active: root.filter == 1;
+                        tone: #059669;
+                        clicked => { root.set-filter(1); }
+                    }
+                    if root.session.errors > 0: Pill {
+                        text: Say.t("Hatalı", "Failed") + " (" + root.session.errors + ")";
+                        active: root.filter == 2;
+                        tone: #e11d48;
+                        clicked => { root.set-filter(2); }
+                    }
+                    if root.session.skipped > 0: Pill {
+                        text: Say.t("Atlanan", "Skipped") + " (" + root.session.skipped + ")";
+                        active: root.filter == 3;
+                        tone: #d97706;
+                        clicked => { root.set-filter(3); }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: #172136; }
+            heading := FileColumns {
+                height: 30px;
+                background: #060913;
+                for column in [
+                    { text: Say.t("DOSYA ADI & YOL", "FILENAME & PATH"), at: 16px, from-end: false },
+                    { text: Say.t("BOYUT", "SIZE"), at: heading.size-end, from-end: true },
+                    { text: Say.t("DURUM", "STATUS"), at: heading.outcome-start, from-end: false },
+                    { text: Say.t("SAĞLAMA", "HASH"), at: heading.end, from-end: true },
+                ]: Text {
+                    x: Dir.x(column.from-end ? column.at - self.width : column.at, self.width, parent.width);
+                    text: column.text;
+                    color: #94a3b8;
+                    font-size: 11px;
+                    font-weight: 600;
+                    letter-spacing: 0.4px;
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: #172136; }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 60px;
+                if root.files.length > 0: ListView {
+                    for row[i] in root.files: HistoryFile {
+                        width: parent.visible-width;
+                        info: row;
+                        show-file => { root.show-file(i); }
+                        copy-hash => { root.copy-hash(i); }
+                    }
+                }
+                if root.files.length == 0: Text {
+                    y: 28px;
+                    text: Say.t("Bu filtreye uygun dosya bulunamadı.", "No files matched filter.");
+                    color: #64748b;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}

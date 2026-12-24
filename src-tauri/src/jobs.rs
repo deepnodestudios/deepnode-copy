@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use crate::screens::{self, Screen};
 use crate::settings::TransferSettings;
@@ -34,8 +34,8 @@ pub struct Jobs {
     late: Vec<Job>,
 }
 
-/// What the web UI shows of the queue.
-#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+/// What the windows show of the queue.
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueueView {
     pub count: usize,
     pub next: Option<String>,
@@ -85,11 +85,10 @@ impl Jobs {
     }
 }
 
-/// Tells the web UI and open choice windows about a changed queue.
-pub fn announce(app: &AppHandle, state: &AppState) {
+/// Tells open choice windows whether a new job would have to wait.
+fn announce(state: &AppState) {
     let waiting = state.jobs().waiting() > 0;
     signals::set(&state.transfer_signal, signals::TRANSFER_ACTIVE, waiting || state.is_busy());
-    let _ = app.emit("app_state", state.view());
 }
 
 /// Queues a job, starts it when nothing else runs, and shows what is going on. `at` is where the
@@ -112,23 +111,23 @@ pub fn add(app: &AppHandle, state: &AppState, job: Job, at: Option<(i32, i32)>) 
     } else {
         log_engine("a transfer is active, the job waits in the queue");
         screens::bring_to_front(app, state);
-        announce(app, state);
+        announce(state);
     }
 }
 
-pub fn clear(app: &AppHandle, state: &AppState) {
+pub fn clear(state: &AppState) {
     state.jobs().waiting.clear();
-    announce(app, state);
+    announce(state);
 }
 
 /// Reserves the engine for a transfer the user starts directly. `ended` has to follow.
-pub fn claim(app: &AppHandle, state: &AppState) -> bool {
+pub fn claim(state: &AppState) -> bool {
     let claimed = {
         let jobs = state.jobs();
         !jobs.canceling && !state.closing.load(Ordering::SeqCst) && state.claim_transfer()
     };
     if claimed {
-        announce(app, state);
+        announce(state);
     }
     claimed
 }
@@ -147,17 +146,15 @@ fn start_next(app: &AppHandle, state: &AppState) {
     let next = take_next(&mut state.jobs(), state);
     match next {
         Some(job) => run(app, state, job),
-        None => announce(app, state),
+        None => announce(state),
     }
 }
 
 fn run(app: &AppHandle, state: &AppState, job: Job) {
-    announce(app, state);
+    announce(state);
     let (app, state) = (app.clone(), state.clone());
     tauri::async_runtime::spawn(async move {
         state.transfer_state.lock().await.begin(&job.sources, &job.destination);
-        let started = serde_json::json!({ "sources": job.sources, "destination": job.destination });
-        let _ = app.emit("job_started", started);
         let mut settings = match job.settings {
             Some(settings) => settings,
             None => screens::transfer_settings(&app, &state).await,
@@ -181,7 +178,6 @@ fn run(app: &AppHandle, state: &AppState, job: Job) {
                 } else {
                     transfer.status = "failed".to_string();
                     transfer.error = Some(reason);
-                    let _ = app.emit("job_failed", ());
                 }
             }
             ended(&app, &state).await;
@@ -196,7 +192,6 @@ pub async fn ended(app: &AppHandle, state: &AppState) {
         if transfer.is_active() {
             // The worker is gone without a word: it crashed.
             transfer.status = "failed".to_string();
-            let _ = app.emit("job_failed", ());
         }
         (transfer.status.clone(), transfer.stats.failed_files, transfer.error.take())
     };
@@ -212,7 +207,7 @@ pub async fn ended(app: &AppHandle, state: &AppState) {
         jobs.waiting.is_empty() && !jobs.canceling
     };
     if let Some(reason) = error.filter(|_| last) {
-        screens::show_failure(app, state, reason);
+        screens::show_failure(state, reason);
     }
     start_next(app, state);
 }
@@ -222,7 +217,7 @@ pub async fn cancel(app: &AppHandle, state: &AppState) {
     if std::mem::replace(&mut state.jobs().canceling, true) {
         return; // clicked twice
     }
-    crate::stop_transfer(app, state).await;
+    crate::stop_transfer(state).await;
     // Decided in one step: a job arriving right now either starts here or in the next process.
     let closes = {
         let mut jobs = state.jobs();
