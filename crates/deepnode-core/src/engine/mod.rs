@@ -5,6 +5,7 @@ pub mod events;
 pub mod scanner;
 pub mod on_finish;
 pub mod coordinator;
+mod worker;
 
 pub use config::{TransferConfig, TransferMode, VerifyMode};
 pub use item::{FileItem, FileItemStatus};

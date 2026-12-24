@@ -6,6 +6,8 @@ use crate::hash::hasher::{HashAlgorithm, MultiHasher};
 use crate::io::buffer::AlignedBuffer;
 use crate::io::win32_file::Win32FileHandle;
 
+const MB: u64 = 1024 * 1024;
+
 pub struct HashVerifier;
 
 impl HashVerifier {
@@ -24,7 +26,9 @@ impl HashVerifier {
         let file = Win32FileHandle::open_read(path, bypass_cache, false)?;
         let file_size = file.get_size()?;
         let mut hasher = MultiHasher::new(algo);
-        let mut buffer = AlignedBuffer::new(4 * 1024 * 1024, 4096);
+        // Several files are read back at the same time when they are not large.
+        let most = if file_size > 16 * MB { 4 * MB } else { MB };
+        let mut buffer = AlignedBuffer::new(file_size.clamp(4096, most) as usize, 4096);
         let mut remaining = file_size;
 
         loop {

@@ -359,7 +359,10 @@ impl Details {
             speed: doing.into(),
             average: format_speed(stats.average_speed_bps).into(),
             // Unknown at first when the window opens during a transfer.
-            peak: Some(self.curve.borrow().peak).filter(|&peak| peak > 0.0).map_or("-".into(), |peak| format_speed(peak as u64).into()),
+            peak: match self.curve.borrow().peak {
+                peak if peak > 0.0 => format_speed(peak as u64).into(),
+                _ => "-".into(),
+            },
             remaining_font: font_for(&remaining, language, "Segoe UI").into(),
             remaining: remaining.into(),
             transferred: format!("{} / {}", format_bytes(stats.transferred_bytes), format_bytes(stats.total_bytes)).into(),
@@ -881,7 +884,7 @@ impl Details {
         window.set_labels(labels(language, strings));
         let languages = texts::all();
         window.set_language(languages.iter().position(|l| l.code == language).unwrap_or(0) as i32);
-        let names = languages.iter().map(|l| choice(&l.native_name, l.code));
+        let names = languages.iter().map(|l| choice(l.native_name, l.code));
         window.set_languages(ModelRc::new(VecModel::from_iter(names)));
         let methods = [
             format!("xxHash3-64, {}", either(language, "en hızlı, önerilen", "fastest, recommended")),

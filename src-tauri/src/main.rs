@@ -1627,11 +1627,20 @@ fn spawn_transfer_worker(
     Ok(())
 }
 
+/// The files are numbered in ascending order. Going through all of them for every event would take
+/// longer than copying them once there are many.
+fn file_of(files: &mut [FileItem], id: u64) -> Option<&mut FileItem> {
+    match files.binary_search_by_key(&id, |file| file.id) {
+        Ok(index) => files.get_mut(index),
+        Err(_) => files.iter_mut().find(|file| file.id == id),
+    }
+}
+
 /// Keeps `transfer_state`, which the windows look at, up to date until the transfer is over.
 async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::UnboundedReceiver<EngineEvent>) {
     fn replace(files: &mut [FileItem], item: &FileItem, status: FileItemStatus) {
         // The whole item: it carries the hashes and the error message.
-        if let Some(file) = files.iter_mut().find(|f| f.id == item.id) {
+        if let Some(file) = file_of(files, item.id) {
             *file = FileItem { status, ..item.clone() };
         }
     }
@@ -1651,13 +1660,13 @@ async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::Unbo
                 cur.phase = None;
                 cur.stats.current_file_name = item.relative_path.to_string_lossy().to_string();
                 cur.stats.current_file_size = item.size;
-                if let Some(file) = cur.files.iter_mut().find(|f| f.id == item.id) {
+                if let Some(file) = file_of(&mut cur.files, item.id) {
                     file.status = FileItemStatus::Copying;
                 }
             }
             EngineEvent::FileProgress { id, transferred, .. } => {
                 cur.stats.current_file_transferred = *transferred;
-                if let Some(file) = cur.files.iter_mut().find(|f| f.id == *id) {
+                if let Some(file) = file_of(&mut cur.files, *id) {
                     file.bytes_transferred = *transferred;
                     file.status = FileItemStatus::Copying;
                 }
@@ -3481,6 +3490,18 @@ fn check_single_instance(raw_args: &[String]) -> bool {
 #[cfg(test)]
 mod cli_args_tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_found_by_its_number() {
+        let numbered = |ids: &[u64]| -> Vec<FileItem> {
+            ids.iter().map(|&id| FileItem::new(id, PathBuf::new(), PathBuf::new(), PathBuf::new(), 0)).collect()
+        };
+        // Also when some were taken out, as for a retry, and in any order.
+        for mut files in [numbered(&[1, 2, 3, 4]), numbered(&[2, 5, 9]), numbered(&[9, 2, 5])] {
+            assert_eq!(file_of(&mut files, 2).map(|file| file.id), Some(2));
+            assert!(file_of(&mut files, 7).is_none());
+        }
+    }
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

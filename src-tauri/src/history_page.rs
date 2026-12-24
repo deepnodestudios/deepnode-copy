@@ -62,7 +62,7 @@ impl HistoryPage {
                 let records = records.borrow();
                 let session = records.sessions.get(row)?;
                 let above = row.checked_sub(1).map(|above| day_of(&records.sessions[above]));
-                let day = Some(day_of(session)).filter(|_| above != Some(day_of(session)));
+                let day = (above != Some(day_of(session))).then(|| day_of(session));
                 let day = day.map(|day| day_name(day, chrono::Local::now().date_naive(), records.language));
                 Some(SessionRow {
                     day: day.unwrap_or_default().into(),
