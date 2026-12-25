@@ -24,7 +24,7 @@ use crate::desk::last_part;
 use crate::log_engine;
 use crate::settings::{self, Choice, Settings};
 use crate::signals::{self, Signal, Takeover};
-use crate::texts::{self, either, font_for, Strings};
+use crate::texts::{self, either, error_text, font_for, Strings};
 use crate::ui::ChoicePopup;
 
 /// Logical size of the window, as laid out in `ui/popup.slint`.
@@ -113,16 +113,11 @@ fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &Settings, langu
     popup.set_rtl(language == "ar");
     popup.set_remember(settings.remember);
     popup.set_selected(if settings.preselected() == Choice::Explorer { 0 } else { 1 });
-    let turkish = language == "tr"; // the settings texts exist in two languages only
-    popup.set_settings_label(if turkish { "Seçim penceresi ayarları" } else { "Selection popup settings" }.into());
-    popup.set_remember_label(if turkish { "Son seçimi hatırla" } else { "Remember last choice" }.into());
+    let t = |turkish, english| either(language, turkish, english);
+    popup.set_settings_label(t("Bu pencerenin ayarları", "Settings of this window").into());
+    popup.set_remember_label(t("Son seçimi hatırla", "Remember the last choice").into());
     popup.set_remember_description(
-        if turkish {
-            "Pencere, son kullandığın işlemi bir sonraki açılışta varsayılan olarak seçili gösterir."
-        } else {
-            "The popup preselects the action you used last time."
-        }
-        .into(),
+        t("Bu pencere bir sonraki açılışında son seçtiğin işlemle gelir.", "Next time, this window offers what you chose last.").into(),
     );
 }
 
@@ -158,11 +153,11 @@ fn show(
     let describe_deepnode = {
         let popup = popup.as_weak();
         let direct = way_of_working(settings, language);
-        let queued = if language == "tr" {
-            "Sıraya eklenir, şu anki aktarım bitince başlar"
-        } else {
-            "Added to the queue, starts after the current transfer"
-        };
+        let queued = either(
+            language,
+            "Sıraya eklenir, şu anki aktarım bitince başlar",
+            "Added to the queue, starts after the current transfer",
+        );
         move || {
             let text = if signals::is_raised(signals::TRANSFER_ACTIVE) { queued } else { direct.as_str() };
             if let Some(popup) = popup.upgrade() {
@@ -351,7 +346,7 @@ fn explorer_copy(request: &Request) -> Result<(), String> {
     };
 
     if request.sources.is_empty() || request.destination.is_empty() {
-        return Err("Kaynak dosyalar veya hedef klasör belirtilmedi.".to_string());
+        return Err("Kaynak dosya veya klasör belirtilmedi".to_string());
     }
 
     struct ComGuard(bool);
@@ -385,8 +380,7 @@ fn explorer_copy(request: &Request) -> Result<(), String> {
     };
     let result = unsafe { SHFileOperationW(&mut operation) };
     if result != 0 {
-        let action = if request.move_files { "taşıma" } else { "kopyalama" };
-        return Err(format!("Windows Gezgini {action} hatası kodu: {result}"));
+        return Err(format!("Windows Gezgini hatası: {result}"));
     }
     if operation.fAnyOperationsAborted.as_bool() {
         return Err("Windows Gezgini işlemi iptal edildi".to_string());
@@ -400,7 +394,7 @@ pub fn message_box(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 }
 
 pub fn show_error(strings: &Strings, reason: &str) {
-    message_box(&format!("{}: {reason}", strings.status_failed), MB_OK | MB_ICONERROR);
+    message_box(&format!("{}: {}", strings.status_failed, error_text(strings.code, reason)), MB_OK | MB_ICONERROR);
 }
 
 /// Reports a failure while the window stays usable. On a thread of its own, because a message
@@ -411,11 +405,11 @@ fn show_error_beside_window(strings: &'static Strings, reason: String) {
 
 /// The same question without our own window, for when that one cannot be drawn.
 fn ask_with_message_box(request: &Request, language: &str) -> Option<Choice> {
-    let answers = if language == "tr" {
-        "Evet: DeepNode Copy\nHayır: Windows Gezgini"
-    } else {
-        "Yes: DeepNode Copy\nNo: Windows Explorer"
-    };
+    let answers = either(
+        language,
+        "Evet: DeepNode Copy\nHayır: Windows Gezgini",
+        "Yes: DeepNode Copy\nNo: Windows Explorer",
+    );
     let source = request.sources.first().map(String::as_str).unwrap_or_default();
     let text = format!("{source}\n→ {}\n\n{answers}", request.destination);
     match message_box(&text, MB_YESNOCANCEL | MB_ICONQUESTION) {

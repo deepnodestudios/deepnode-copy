@@ -133,7 +133,7 @@ export component SettingsPage inherits Rectangle {
             spacing: 28px;
             alignment: start;
             Group {
-                title: Say.t("Kopyalama", "Copying");
+                title: Say.t("Kopyalama", "Copy options");
                 Setting {
                     title: Say.t("Aynı adlı dosya varsa", "When a file exists already");
                     ConflictSelect { current: root.conflict-policy; chosen(i) => { root.conflict-policy-chosen(i); } }

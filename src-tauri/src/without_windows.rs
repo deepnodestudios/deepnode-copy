@@ -21,8 +21,7 @@ pub fn take_over(app: AppHandle, state: AppState) {
             return;
         }
         if failed_files > 0 {
-            let text = either(language, "dosya aktarılamadı.", "file(s) could not be transferred.");
-            popup::show_error(strings, &format!("{failed_files} {text}"));
+            popup::show_error(strings, &crate::copy_window::failure_text(failed_files, language));
         } else if state.transfer_state.blocking_lock().number == 0 {
             popup::show_error(strings, either(language, "Pencere açılamadı.", "The window could not be opened."));
         }

@@ -1133,80 +1133,11 @@ pub fn register_shell_context_menu(lang: &str) -> Result<String, String> {
     let exe_str = exe.to_string_lossy().to_string();
     let exe_icon = format!("\"{}\",0", exe_str);
 
-    let (copy_title, move_title, paste_title, success_msg) = match lang {
-        "tr" => (
-            "DeepNode Copy ile Kopyala",
-            "DeepNode Copy ile Taşı",
-            "DeepNode Copy ile Buraya Yapıştır",
-            "Windows sağ tık menü entegrasyonu başarıyla kaydedildi!",
-        ),
-        "de" => (
-            "Mit DeepNode Copy kopieren",
-            "Mit DeepNode Copy verschieben",
-            "Hier mit DeepNode Copy einfügen",
-            "Windows-Kontextmenü erfolgreich registriert!",
-        ),
-        "es" => (
-            "Copiar con DeepNode Copy",
-            "Mover con DeepNode Copy",
-            "Pegar aquí con DeepNode Copy",
-            "¡Integración del menú contextual de Windows registrada con éxito!",
-        ),
-        "fr" => (
-            "Copier avec DeepNode Copy",
-            "Déplacer avec DeepNode Copy",
-            "Coller ici avec DeepNode Copy",
-            "Intégration du menu contextuel Windows enregistrée avec succès !",
-        ),
-        "it" => (
-            "Copia con DeepNode Copy",
-            "Sposta con DeepNode Copy",
-            "Incolla qui con DeepNode Copy",
-            "Integrazione del menu contestuale di Windows registrata con successo!",
-        ),
-        "pt" => (
-            "Copiar com DeepNode Copy",
-            "Mover com DeepNode Copy",
-            "Colar aqui com DeepNode Copy",
-            "Integração do menu de contexto do Windows registrada com sucesso!",
-        ),
-        "ru" => (
-            "Копировать с DeepNode Copy",
-            "Переместить с DeepNode Copy",
-            "Вставить сюда с DeepNode Copy",
-            "Интеграция с контекстным меню Windows успешно зарегистрирована!",
-        ),
-        "ja" => (
-            "DeepNode Copy でコピー",
-            "DeepNode Copy で移動",
-            "DeepNode Copy でここに貼り付け",
-            "Windows右クリックメニューの統合が完了しました！",
-        ),
-        "ko" => (
-            "DeepNode Copy로 복사",
-            "DeepNode Copy로 이동",
-            "DeepNode Copy로 여기에 붙여넣기",
-            "Windows 우클릭 메뉴 등록이 완료되었습니다!",
-        ),
-        "zh-CN" => (
-            "使用 DeepNode Copy 复制",
-            "使用 DeepNode Copy 移动",
-            "使用 DeepNode Copy 粘贴到此处",
-            "Windows 右键菜单集成已成功注册！",
-        ),
-        "zh-TW" => (
-            "使用 DeepNode Copy 複製",
-            "使用 DeepNode Copy 移動",
-            "使用 DeepNode Copy 貼上至此處",
-            "Windows 右鍵功能表整合已成功註冊！",
-        ),
-        _ => (
-            "Copy with DeepNode Copy",
-            "Move with DeepNode Copy",
-            "Paste here with DeepNode Copy",
-            "Windows context menu integration successfully registered!",
-        ),
-    };
+    let t = |turkish, english| texts::either(lang, turkish, english);
+    let copy_title = t("DeepNode Copy ile Kopyala", "Copy with DeepNode Copy");
+    let move_title = t("DeepNode Copy ile Taşı", "Move with DeepNode Copy");
+    let paste_title = t("DeepNode Copy ile Buraya Yapıştır", "Paste here with DeepNode Copy");
+    let success_msg = t("Sağ tık menüsüne eklendi.", "Added to the context menu.");
 
     // 1. Files (*)
     run_reg(&["add", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeCopy", "/ve", "/d", copy_title, "/f"])?;
@@ -1355,14 +1286,7 @@ pub fn unregister_shell_context_menu(lang: &str) -> String {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
-    match lang {
-        "tr" => "Windows sağ tık menü entegrasyonu başarıyla kaldırıldı.",
-        "de" => "Windows-Kontextmenü erfolgreich entfernt.",
-        "es" => "Integración del menú contextual de Windows eliminada con éxito.",
-        "fr" => "Intégration du menu contextuel Windows supprimée avec succès.",
-        _ => "Windows context menu integration successfully removed.",
-    }
-    .to_string()
+    texts::either(lang, "Sağ tık menüsünden kaldırıldı.", "Removed from the context menu.").to_string()
 }
 
 /// Runs a transfer the engine was reserved for (`jobs::claim`). `jobs::ended` follows by itself
@@ -1377,7 +1301,7 @@ fn spawn_transfer_worker(
     destination: Option<PathBuf>,
 ) -> Result<(), String> {
     if state.is_worker_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return Err("Aktif bir aktarım iş parçacığı zaten çalışıyor".to_string());
+        return Err("Aktif bir aktarım zaten devam ediyor".to_string());
     }
 
     let total_bytes: u64 = items.iter().map(|i| i.size).sum();
@@ -1386,9 +1310,9 @@ fn spawn_transfer_worker(
     // Prepare transfer session record for history database
     let session_uuid = uuid::Uuid::new_v4().to_string();
     let source_summary = if !items.is_empty() {
-        let first = items[0].src_path.file_name().and_then(|n| n.to_str()).unwrap_or("Dosya");
+        let first = items[0].src_path.file_name().and_then(|n| n.to_str()).unwrap_or("-");
         if items.len() > 1 {
-            format!("{} (+{} öğe)", first, items.len() - 1)
+            format!("{} (+{})", first, items.len() - 1)
         } else {
             first.to_string()
         }
@@ -1398,7 +1322,7 @@ fn spawn_transfer_worker(
             .first()
             .and_then(|r| r.src.file_name())
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Boş aktarım".to_string())
+            .unwrap_or_else(|| "-".to_string())
     };
     let dest_str = destination.as_ref().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     let mode_str = format!("{:?}", config.mode).to_lowercase();
@@ -1907,7 +1831,7 @@ pub async fn begin_transfer(app: &AppHandle, state: &AppState, request: Transfer
 
     let (mut items, mut folders) = scan_res.map_err(|e| e.to_string())?;
     if items.is_empty() && !folders.creates_folders() {
-        return Err("No valid files found in source paths".to_string());
+        return Err("Geçerli hiçbir kaynak dosya veya klasör bulunamadı".to_string());
     }
 
     let exclusions: Vec<PathBuf> = exclude_paths
@@ -2008,7 +1932,7 @@ async fn show_as_running(state: &AppState, items: &[FileItem], destination: &Pat
 pub async fn retry_failed(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let mut retry_items = state.last_failed_items.lock().await.clone();
     if retry_items.is_empty() {
-        return Err("No failed items to retry".to_string());
+        return Err("Yeniden denenecek dosya yok".to_string());
     }
 
     // Reset status of all retry items to Pending and clear transient failure errors
@@ -2076,7 +2000,7 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
             );
             if res.0 as usize <= 32 {
-                return Err(format!("URL açılamadı: ShellExecuteW hata kodu {}", res.0 as usize));
+                return Err(format!("URL açılamadı: ShellExecuteW {}", res.0 as usize));
             }
         }
         Ok(())
@@ -2179,7 +2103,7 @@ fn verify_installer_authenticode(path: &Path) -> Result<(), String> {
 
     if !output.status.success() {
         log_engine(&format!("CRITICAL: Installer authenticode validation failed for {:?}", path));
-        return Err("Güvenlik Hatası: Güncelleme yükleyicisi geçerli bir DeepNode dijital imzasına sahip değil veya bozulmuş!".to_string());
+        return Err("Güncelleme kurulmadı, dijital imzası eksik ya da bozuk".to_string());
     }
 
     Ok(())
@@ -2205,7 +2129,7 @@ pub async fn check_latest_release() -> Result<LatestReleaseInfo, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("DeepNodeCopy/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| format!("HTTP client oluşturulamadı: {}", e))?;
+        .map_err(|e| format!("GitHub'a bağlanılamadı: {}", e))?;
 
     let url = "https://api.github.com/repos/deepnodestudios/deepnode-copy/releases/latest";
     let res = client
@@ -2213,13 +2137,13 @@ pub async fn check_latest_release() -> Result<LatestReleaseInfo, String> {
         .header("Accept", "application/vnd.github.v3+json")
         .send()
         .await
-        .map_err(|e| format!("GitHub API bağlantı hatası: {}", e))?;
+        .map_err(|e| format!("GitHub'a bağlanılamadı: {}", e))?;
 
     if !res.status().is_success() {
-        return Err(format!("GitHub API yanıt vermedi: HTTP {}", res.status()));
+        return Err(format!("GitHub yanıt vermedi: HTTP {}", res.status()));
     }
 
-    let val: serde_json::Value = res.json().await.map_err(|e| format!("JSON ayrıştırma hatası: {}", e))?;
+    let val: serde_json::Value = res.json().await.map_err(|e| format!("GitHub yanıt vermedi: {}", e))?;
 
     let tag_name = val["tag_name"].as_str().unwrap_or("").to_string();
     let name = val["name"].as_str().unwrap_or(&tag_name).to_string();
@@ -2913,7 +2837,7 @@ pub fn install_app_update() -> Result<(), String> {
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
                 );
                 if res.0 as usize <= 32 {
-                    return Err(format!("Kurulum başlatılamadı: ShellExecuteW hata kodu {}", res.0 as usize));
+                    return Err(format!("Kurulum başlatılamadı: ShellExecuteW {}", res.0 as usize));
                 }
             }
         } else {
@@ -3008,7 +2932,7 @@ pub fn install_app_update() -> Result<(), String> {
     }
 }
 
-const NO_HISTORY: &str = "Veritabanı bağlantısı mevcut değil (Database unavailable)";
+const NO_HISTORY: &str = "Geçmiş şu anda açılamıyor";
 
 /// The latest transfers, those that match `filter` if it is not empty.
 pub async fn history_sessions(state: &AppState, filter: &str) -> Result<Vec<deepnode_db::SessionRecord>, String> {
@@ -3055,21 +2979,44 @@ fn sanitize_csv_cell(input: &str) -> String {
 }
 
 /// A report about a transfer: "csv", "checksum" or "html".
-pub async fn export_history_session(state: &AppState, session_id: i64, format: String) -> Result<String, String> {
+pub async fn export_history_session(
+    state: &AppState,
+    session_id: i64,
+    format: String,
+    language: &'static str,
+) -> Result<String, String> {
     let db_guard = state.db.lock().await;
     let (session, files) = if let Some(ref db) = *db_guard {
         let s = db.get_session_by_id(session_id).map_err(|e| e.to_string())?
-            .ok_or_else(|| "Oturum bulunamadı".to_string())?;
+            .ok_or_else(|| "Geçmiş şu anda açılamıyor".to_string())?;
         let f = db.get_files_by_session(session_id).map_err(|e| e.to_string())?;
         (s, f)
     } else {
-        return Err("Veritabanı hazır değil".to_string());
+        return Err("Geçmiş şu anda açılamıyor".to_string());
     };
 
     tokio::task::spawn_blocking(move || {
+        let t = |turkish: &'static str, english: &'static str| texts::either(language, turkish, english);
+        let outcome = |status: &str| match status.to_lowercase().as_str() {
+            "completed" => t("Tamamlandı", "Completed").to_string(),
+            "failed" => t("Başarısız", "Failed").to_string(),
+            "skipped" => t("Atlandı", "Skipped").to_string(),
+            "canceled" => t("İptal edildi", "Canceled").to_string(),
+            other => history_page::other_outcome(other, language).to_string(),
+        };
         match format.to_lowercase().as_str() {
             "csv" => {
-                let mut csv = String::from("Kaynak,Hedef,Boyut,Durum,KaynakHash,HedefHash,Hata\n");
+                let columns = [
+                    t("Kaynak", "Source"),
+                    t("Hedef", "Target"),
+                    t("Boyut", "Size"),
+                    t("Durum", "Status"),
+                    t("Kaynağın sağlaması", "Checksum of the source"),
+                    t("Hedefin sağlaması", "Checksum of the target"),
+                    t("Hata", "Error"),
+                ];
+                // Excel needs the mark in front to read the letters of other languages.
+                let mut csv = format!("\u{feff}{}\n", columns.join(","));
                 for f in files {
                     csv.push_str(&format!(
                         "\"{}\",\"{}\",{},\"{}\",\"{}\",\"{}\",\"{}\"\n",
@@ -3079,7 +3026,7 @@ pub async fn export_history_session(state: &AppState, session_id: i64, format: S
                         f.status,
                         f.src_hash.unwrap_or_default(),
                         f.dst_hash.unwrap_or_default(),
-                        sanitize_csv_cell(&f.error_message.unwrap_or_default())
+                        sanitize_csv_cell(&texts::error_text(language, &f.error_message.unwrap_or_default()))
                     ));
                 }
                 Ok(csv)
@@ -3103,10 +3050,10 @@ pub async fn export_history_session(state: &AppState, session_id: i64, format: S
                 let duration_secs = session.end_time.map(|e| (e - session.start_time).num_seconds()).unwrap_or(0);
                 let mut html = format!(
                     r#"<!DOCTYPE html>
-<html lang="tr">
+<html lang="{language}" dir="{direction}">
 <head>
     <meta charset="UTF-8">
-    <title>DeepNode Copy Aktarım Raporu - {start_time}</title>
+    <title>{title} - {start_time}</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f1f5f9; padding: 24px; margin: 0; }}
         .card {{ background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 20px; border: 1px solid #334155; }}
@@ -3116,7 +3063,7 @@ pub async fn export_history_session(state: &AppState, session_id: i64, format: S
         .stat-label {{ font-size: 11px; color: #94a3b8; text-transform: uppercase; }}
         .stat-val {{ font-size: 16px; font-weight: 700; color: #f8fafc; margin-top: 4px; }}
         table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
-        th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid #334155; }}
+        th, td {{ padding: 10px 12px; text-align: start; border-bottom: 1px solid #334155; }}
         th {{ background: #0f172a; color: #94a3b8; font-weight: 600; text-transform: uppercase; font-size: 11px; }}
         .completed {{ color: #4ade80; font-weight: 600; }}
         .failed {{ color: #f87171; font-weight: 600; }}
@@ -3127,30 +3074,43 @@ pub async fn export_history_session(state: &AppState, session_id: i64, format: S
 </head>
 <body>
     <div class="card">
-        <h1>DeepNode Copy Aktarım Raporu</h1>
+        <h1>{title}</h1>
         <div class="grid">
-            <div class="stat"><div class="stat-label">Tarih</div><div class="stat-val">{start_time}</div></div>
-            <div class="stat"><div class="stat-label">Durum</div><div class="stat-val">{status}</div></div>
-            <div class="stat"><div class="stat-label">Toplam Dosya</div><div class="stat-val">{total_files}</div></div>
-            <div class="stat"><div class="stat-label">Aktarılan Boyut</div><div class="stat-val">{size_mb:.2} MB</div></div>
-            <div class="stat"><div class="stat-label">Süre</div><div class="stat-val">{duration} sn</div></div>
-            <div class="stat"><div class="stat-label">Ortalama Hız</div><div class="stat-val">{avg_speed:.1} MB/s</div></div>
+            <div class="stat"><div class="stat-label">{date_label}</div><div class="stat-val">{start_time}</div></div>
+            <div class="stat"><div class="stat-label">{status_label}</div><div class="stat-val">{status}</div></div>
+            <div class="stat"><div class="stat-label">{files_label}</div><div class="stat-val">{total_files}</div></div>
+            <div class="stat"><div class="stat-label">{transferred_label}</div><div class="stat-val">{size_mb:.2} MB</div></div>
+            <div class="stat"><div class="stat-label">{duration_label}</div><div class="stat-val">{duration} {seconds}</div></div>
+            <div class="stat"><div class="stat-label">{speed_label}</div><div class="stat-val">{avg_speed:.1} MB/s</div></div>
         </div>
-        <div style="font-size: 12px; color: #94a3b8;"><strong>Hedef:</strong> {destination}</div>
+        <div style="font-size: 12px; color: #94a3b8;"><strong>{target_label}:</strong> {destination}</div>
     </div>
     <div class="card">
         <table>
             <thead>
                 <tr>
-                    <th>Dosya Yolu</th>
-                    <th>Boyut</th>
-                    <th>Durum</th>
-                    <th>Doğrulama Sağlaması (Hash)</th>
+                    <th>{path_label}</th>
+                    <th>{size_label}</th>
+                    <th>{status_label}</th>
+                    <th>{hash_label}</th>
                 </tr>
             </thead>
             <tbody>"#,
-                    start_time = session.start_time.format("%d.%m.%Y %H:%M:%S"),
-                    status = session.status.to_uppercase(),
+                    direction = if language == "ar" { "rtl" } else { "ltr" },
+                    title = t("DeepNode Copy Aktarım Raporu", "DeepNode Copy transfer report"),
+                    date_label = t("Tarih", "Date"),
+                    status_label = t("Durum", "Status"),
+                    files_label = t("Dosya", "Files"),
+                    transferred_label = t("Aktarılan", "Transferred"),
+                    duration_label = t("Süre", "Duration"),
+                    speed_label = t("Ortalama hız", "Average speed"),
+                    target_label = t("Hedef", "Target"),
+                    path_label = t("Dosya yolu", "File path"),
+                    size_label = t("Boyut", "Size"),
+                    hash_label = t("Sağlama", "Checksum"),
+                    seconds = texts::of(language).seconds,
+                    start_time = copy_window::format_date(session.start_time.timestamp() as u64, language),
+                    status = outcome(&session.status),
                     total_files = session.total_files,
                     size_mb = session.transferred_bytes as f64 / 1_048_576.0,
                     duration = duration_secs,
@@ -3171,7 +3131,7 @@ pub async fn export_history_session(state: &AppState, session_id: i64, format: S
                         escape_html(&f.src_path),
                         size_mb,
                         f.status.to_lowercase(),
-                        f.status.to_uppercase(),
+                        outcome(&f.status),
                         escape_html(&hash_display)
                     ));
                 }
@@ -3180,7 +3140,7 @@ pub async fn export_history_session(state: &AppState, session_id: i64, format: S
                     r#"</tbody>
             </table>
         </div>
-        <div class="footer">Oluşturuldu: DeepNode Copy | Kriptografik Bütünlük Doğrulandı</div>
+        <div class="footer">DeepNode Copy</div>
     </body>
     </html>"#
                 );

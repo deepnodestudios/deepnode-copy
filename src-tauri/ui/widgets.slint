@@ -5,15 +5,17 @@ import { Dir, Icon, Tip } from "common.slint";
 import { Icons } from "icons.slint";
 import { Look } from "look.slint";
 
-/// For texts that exist in two languages only.
+/// The texts of the detailed window. Turkish and English stand where they are used, the app knows the
+/// other languages.
 export global Say {
-    in property <bool> turkish: true;
+    in property <string> language: "tr";
+    pure callback translate(language: string, turkish: string, english: string) -> string;
     pure public function t(turkish: string, english: string) -> string {
-        root.turkish ? turkish : english
+        root.translate(root.language, turkish, english)
     }
     /// A share from 0 to 1.
     pure public function percent(share: float) -> string {
-        root.turkish ? "%" + floor(share * 100) : floor(share * 100) + "%"
+        root.language == "tr" ? "%" + floor(share * 100) : floor(share * 100) + "%"
     }
 }
 

@@ -7,6 +7,7 @@ use tauri::async_runtime::spawn;
 
 use crate::details::{self, Details};
 use crate::jobs::{self, Update};
+use crate::texts::error_text;
 use crate::ui::{AboutTexts, DetailsWindow, UpdateStep};
 use crate::{log_engine, Download, LatestReleaseInfo};
 
@@ -92,7 +93,7 @@ impl About {
                 self.show_texts(details);
             }
             Download::Failed(reason) => {
-                details.window.set_update_error(reason.into());
+                details.window.set_update_error(error_text(details.code(), &reason).into());
                 self.set_step(details, UpdateStep::DownloadFailed);
             }
             Download::Ready => self.install(details, Update::Downloaded),
@@ -115,7 +116,7 @@ impl About {
         }
         let step = match release {
             Err(e) => {
-                details.window.set_update_error(e.into());
+                details.window.set_update_error(error_text(details.code(), &e).into());
                 UpdateStep::Failed
             }
             Ok(release) if crate::compare_semver(&release.tag_name, CURRENT) <= 0 => UpdateStep::UpToDate,
@@ -179,7 +180,7 @@ impl About {
     }
 
     pub fn show_install_error(&self, details: &Details, reason: String) {
-        details.window.set_update_error(reason.into());
+        details.window.set_update_error(error_text(details.code(), &reason).into());
         self.set_step(details, UpdateStep::DownloadFailed);
     }
 }

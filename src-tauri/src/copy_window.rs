@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::jobs::{self, QueueView};
 use crate::screens::{self, Screen};
-use crate::texts::{self, either as in_language, font_for, Strings};
+use crate::texts::{self, counted, day_format, either as in_language, font_for, Strings};
 use crate::ui::{ConflictTexts, CopyWindow, Labels, Stage, TransferTexts};
 use crate::{log_engine, popup, settings, signals, ui_thread, AppState, CurrentTransferState, FilePhase};
 
@@ -398,29 +398,21 @@ fn transfer_texts(
     let percentage = stats.overall_percentage.clamp(0.0, 100.0);
     let remaining = format_eta(if stage == Stage::Canceled { 0 } else { stats.eta_seconds }, strings);
     let result = match stage {
-        Stage::Completed if stats.skipped_files > 0 => format!(
-            "{}, {} {}",
-            t("Bitti", "Done"),
-            stats.skipped_files,
-            t("dosya atlandı", "file(s) skipped")
-        ),
+        Stage::Completed if stats.skipped_files > 0 => skipped_text(stats.skipped_files, language),
         Stage::Completed => t("Bitti, hepsi yerinde", "Done, everything has arrived").to_string(),
         Stage::Canceled => t("İptal edildi", "Canceled").to_string(),
         Stage::Failed => failure_text(stats.failed_files, language),
         _ => t("Beklemede", "Idle").to_string(),
     };
     let countdown = closes_in.filter(|left| !left.is_zero()).map(|left| {
-        match language {
-            "tr" => format!("{} sn sonra kapanır", left.as_secs_f32().ceil()),
-            _ => format!("closes in {} s", left.as_secs_f32().ceil()),
-        }
+        t("{n} sn sonra kapanır", "closes in {n} s").replace("{n}", &left.as_secs_f32().ceil().to_string())
     });
     let queue_text = match (queue.count, queue.failures) {
         (0, 0) => String::new(),
-        (0, failures) if language == "tr" => format!("Önceki işlerde {failures} hata"),
-        (0, failures) => format!("{failures} earlier error(s)"),
-        (count, _) if language == "tr" => format!("Sırada {count} iş"),
-        (count, _) => format!("{count} queued"),
+        (0, failures) => {
+            counted(language, failures, "Önceki işlerde {n} hata", "{n} earlier error", "{n} earlier errors")
+        }
+        (count, _) => counted(language, count, "Sırada {n} iş", "{n} queued", "{n} queued"),
     };
     TransferTexts {
         stage,
@@ -448,8 +440,19 @@ fn transfer_texts(
 pub fn failure_text(failed_files: usize, language: &str) -> String {
     match failed_files {
         0 => in_language(language, "Aktarım yapılamadı", "The transfer failed").to_string(),
-        failed => format!("{failed} {}", in_language(language, "dosya aktarılamadı", "file(s) could not be transferred")),
+        failed => counted(
+            language,
+            failed,
+            "{n} dosya aktarılamadı",
+            "{n} file could not be transferred",
+            "{n} files could not be transferred",
+        ),
     }
+}
+
+/// How a transfer ended that left files out.
+pub fn skipped_text(files: usize, language: &str) -> String {
+    counted(language, files, "Bitti, {n} dosya atlandı", "Done, {n} file skipped", "Done, {n} files skipped")
 }
 
 /// Rounded down: 100 % are reached only at the end.
@@ -495,14 +498,8 @@ pub fn format_date(modified: u64, language: &str) -> String {
     use chrono::TimeZone;
     let time = i64::try_from(modified).ok().filter(|&t| t > 0).and_then(|t| chrono::Local.timestamp_opt(t, 0).single());
     let Some(time) = time else { return "-".to_string() };
-    let format = match language {
-        "tr" => "%d.%m.%Y %H:%M:%S",
-        "de" => "%-d.%-m.%Y, %H:%M:%S",
-        "ru" => "%d.%m.%Y, %H:%M:%S",
-        "fr" => "%d/%m/%Y %H:%M:%S",
-        _ => "%-m/%-d/%Y, %-I:%M:%S %p",
-    };
-    time.format(format).to_string()
+    let clock = if language == "en" { "%-I:%M:%S %p" } else { "%H:%M:%S" };
+    time.format(&format!("{} {clock}", day_format(language))).to_string()
 }
 
 #[cfg(test)]
@@ -555,7 +552,7 @@ mod tests {
         assert_eq!((shown.stage, shown.result.as_str()), (Stage::Failed, "2 dosya aktarılamadı"));
         let stats = TransferStats { skipped_files: 1, ..Default::default() };
         let shown = texts("completed", stats, (0, 0), "de");
-        assert_eq!((shown.stage, shown.result.as_str()), (Stage::Completed, "Done, 1 file(s) skipped"));
+        assert_eq!((shown.stage, shown.result.as_str()), (Stage::Completed, "Fertig, 1 Datei übersprungen"));
     }
 
     #[test]

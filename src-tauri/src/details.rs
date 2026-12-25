@@ -22,16 +22,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::about::About;
 use crate::copy_window::{
-    conflict_texts, failure_text, format_bytes, format_eta, format_percent, format_speed, labels, phase_text, stage_of,
+    conflict_texts, failure_text, format_bytes, format_eta, format_percent, format_speed, labels, phase_text, skipped_text,
+    stage_of,
 };
 use crate::desk::{last_part, target_of, Change, Desk, Row};
 use crate::history_page::HistoryPage;
 use crate::rows::Rows;
 use crate::screens::{self, Screen};
 use crate::settings::{self, Settings, Theme, TransferSettings, HASH_METHODS};
-use crate::texts::{self, either, font_for, mono_font, Strings};
+use crate::texts::{self, counted, either, error_text, font_for, listed, mono_font, Strings};
 use crate::ui::{
-    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, MenuCommand, Page, RowKind, RowState, Stage,
+    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, MenuCommand, Page, RowKind, RowState, Say,
+    Stage,
     TransferFacts,
 };
 use crate::{
@@ -131,6 +133,7 @@ impl Details {
     pub fn new(app: AppHandle, state: AppState) -> Result<Rc<Self>, slint::PlatformError> {
         let window = DetailsWindow::new()?;
         window.set_mono_font(mono_font().into());
+        window.global::<Say>().on_translate(|language, turkish, english| either(&language, &turkish, &english).into());
         let desk = Rc::new(RefCell::new(Desk::default()));
         let context = Rc::new(RowContext {
             language: Cell::new("tr"),
@@ -255,7 +258,7 @@ impl Details {
     /// A message box of Windows in front of this window, which stays alive behind it.
     pub fn message(&self, text: &str, icon: MESSAGEBOX_STYLE) {
         let owner = self.hwnd().map(|hwnd| hwnd.0 as isize);
-        let text = windows::core::HSTRING::from(text);
+        let text = windows::core::HSTRING::from(error_text(self.code(), text));
         std::thread::spawn(move || unsafe {
             let owner = HWND(owner.unwrap_or_default() as *mut _);
             MessageBoxW(owner, &text, windows::core::w!("DeepNode Copy"), MB_OK | icon)
@@ -381,7 +384,7 @@ impl Details {
         let count = desk.count();
         self.window.set_list_title(
             match desk.selected_count() {
-                0 => format!("{count} {}", t("dosya", "files")),
+                0 => counted(language, count, "{n} dosya", "{n} file", "{n} files"),
                 selected => format!("{selected} / {count} {}", t("seçili", "selected")),
             }
             .into(),
@@ -396,15 +399,24 @@ impl Details {
 
         let waiting = match (queue.count, &queue.next) {
             (0, _) => String::new(),
-            (count, next) if language == "tr" => {
-                format!("Sırada {count} iş var. Sonraki: {}", next.as_deref().unwrap_or_default())
-            }
-            (count, next) => format!("{count} job(s) are waiting. Next: {}", next.as_deref().unwrap_or_default()),
+            (count, next) => counted(
+                language,
+                count,
+                "Sırada {n} iş var. Sonraki: {next}",
+                "{n} job is waiting. Next: {next}",
+                "{n} jobs are waiting. Next: {next}",
+            )
+            .replace("{next}", next.as_deref().unwrap_or_default()),
         };
         let failures = match queue.failures {
             0 => String::new(),
-            count if language == "tr" => format!("Önceki işlerde {count} hata var, Geçmiş'e bak"),
-            count => format!("{count} error(s) in earlier jobs, see History"),
+            count => counted(
+                language,
+                count,
+                "Önceki işlerde {n} hata var, Geçmiş'e bak",
+                "{n} error in earlier jobs, see History",
+                "{n} errors in earlier jobs, see History",
+            ),
         };
         self.window.set_waiting(waiting.into());
         self.window.set_earlier_failures(failures.into());
@@ -705,7 +717,7 @@ impl Details {
             .into(),
             attempts: match file.map_or(0, |file| file.retry_attempts) {
                 0 => t("İlk deneme", "Initial pass").to_string(),
-                attempts => format!("{attempts} {}", t("tekrar", "retries")),
+                attempts => counted(language, attempts as usize, "{n} tekrar", "{n} retry", "{n} retries"),
             }
             .into(),
             method: if verifies { self.window.get_hash_method() } else { "-".into() },
@@ -716,7 +728,7 @@ impl Details {
                 _ => t("Bekliyor", "Pending"),
             }
             .into(),
-            error: file.and_then(|file| file.error_message.as_deref()).unwrap_or_default().into(),
+            error: error_text(language, file.and_then(|file| file.error_message.as_deref()).unwrap_or_default()).into(),
         });
         self.properties_of.replace(source);
         self.window.set_dialog(Dialog::Properties);
@@ -876,7 +888,7 @@ impl Details {
         let (window, (language, strings)) = (&self.window, self.language.get());
         self.context.language.set(language);
         window.set_rtl(language == "ar");
-        window.set_turkish(language == "tr");
+        window.global::<Say>().set_language(language.into());
         window.set_text_font(font_for(&format!("{}{}", strings.pause, strings.about), language, "Segoe UI").into());
         window.set_copy_text(strings.copy.into());
         window.set_move_text(strings.move_files.into());
@@ -1092,7 +1104,7 @@ fn transfer_headline(transfer: &CurrentTransferState, stage: Stage, asking: bool
         _ if asking => t("Cevabını bekliyor", "Waiting for your answer"),
         Stage::Paused => t("Duraklatıldı", "Paused"),
         Stage::Completed if stats.skipped_files > 0 => {
-            format!("{}, {} {}", t("Bitti", "Done"), stats.skipped_files, t("dosya atlandı", "file(s) skipped"))
+            skipped_text(stats.skipped_files, language)
         }
         Stage::Completed => t("Bitti, hepsi yerinde", "Done, everything has arrived"),
         Stage::Canceled => t("İptal edildi", "Canceled"),
@@ -1107,8 +1119,11 @@ fn transfer_headline(transfer: &CurrentTransferState, stage: Stage, asking: bool
 fn list_headline(desk: &Desk, size: u64, language: &str) -> String {
     match (desk.files().len(), desk.sources.len()) {
         (0, 0) => either(language, "Ne kopyalayalım?", "What shall we copy?").to_string(),
-        (0, sources) => format!("{sources} {}", either(language, "öğe hazır", "item(s) ready")),
-        (files, _) => format!("{files} {}, {}", either(language, "dosya hazır", "file(s) ready"), format_bytes(size)),
+        (0, sources) => counted(language, sources, "{n} öğe hazır", "{n} item ready", "{n} items ready"),
+        (files, _) => {
+            let ready = counted(language, files, "{n} dosya hazır", "{n} file ready", "{n} files ready");
+            listed(language, &[ready, format_bytes(size)])
+        }
     }
 }
 
@@ -1202,7 +1217,10 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
                     }
                     RowState::Done => t("Kopyalandı", "Copied").into(),
                     RowState::Current => context.doing.borrow().as_str().into(),
-                    RowState::Failed => file.error_message.as_deref().unwrap_or(t("Başarısız", "Failed")).into(),
+                    RowState::Failed => match &file.error_message {
+                        Some(error) => error_text(language, error).into(),
+                        None => t("Başarısız", "Failed").into(),
+                    },
                     RowState::Skipped => t("Atlandı", "Skipped").into(),
                     RowState::Waiting if file.status == FileItemStatus::Canceled => t("İptal Edildi", "Canceled").into(),
                     RowState::Waiting => t("Bekliyor", "Waiting").into(),
@@ -1291,7 +1309,11 @@ impl Curve {
 /// A number the way the language writes it: 1.234.567 or 1,234,567.
 fn grouped(number: u64, language: &str) -> String {
     let digits = number.to_string();
-    let separator = if language == "tr" { '.' } else { ',' };
+    let separator = match language {
+        "tr" | "de" | "es" | "it" | "pt" | "nl" | "id" | "vi" => '.',
+        "fr" | "ru" | "uk" | "pl" | "sv" => '\u{a0}',
+        _ => ',',
+    };
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
@@ -1354,7 +1376,7 @@ mod tests {
     #[test]
     fn the_headline_says_what_waits_or_runs() {
         assert_eq!(list_headline(&Desk::default(), 0, "tr"), "Ne kopyalayalım?");
-        assert_eq!(list_headline(&desk(vec![]), 0, "en"), "2 item(s) ready");
+        assert_eq!(list_headline(&desk(vec![]), 0, "en"), "2 items ready");
         let files = vec![file(1, r"D:\Proje\a.txt", FileItemStatus::Pending)];
         assert_eq!(list_headline(&desk(files), 100, "tr"), "1 dosya hazır, 100.0 B");
 

@@ -15,7 +15,7 @@ use crate::copy_window::{format_bytes, format_date};
 use crate::desk::last_part;
 use crate::details::{self, file_kind, Details};
 use crate::rows::Rows;
-use crate::texts::{either, font_for};
+use crate::texts::{counted, day_format, either, error_text, font_for, listed};
 use crate::ui::{DetailsWindow, HistoryFileRow, Outcome, Page, SessionRow, SessionTexts};
 use crate::{dialog, log_engine, ui_thread};
 
@@ -234,6 +234,8 @@ impl HistoryPage {
         let language = records.language;
         let count = |status: &str| records.files.iter().filter(|file| file.status == status).count() as i32;
         let row = session_row(session, language);
+        // The window writes these in front of the paths, in the same font.
+        let (from, to) = (either(language, "Kaynak: ", "From: "), either(language, "Hedef: ", "To: "));
         details.window.set_session(SessionTexts {
             moved: row.moved,
             outcome: row.outcome,
@@ -244,14 +246,15 @@ impl HistoryPage {
             date: format_date(session.start_time.timestamp() as u64, language).into(),
             id: session.session_uuid.as_str().into(),
             destination: session.destination.as_str().into(),
-            destination_font: font_for(&session.destination, language, "Segoe UI").into(),
-            source: session.source_summary.as_str().into(),
-            source_font: font_for(&session.source_summary, language, "Segoe UI").into(),
+            destination_font: font_for(&format!("{to}{}", session.destination), language, "Segoe UI").into(),
+            // Versions up to 0.4.2 wrote "(+7 öğe)".
+            source: session.source_summary.replace(" öğe)", ")").into(),
+            source_font: font_for(&format!("{from}{}", session.source_summary), language, "Segoe UI").into(),
             size: format_bytes(size_of(session)).into(),
             files: match session.failed_files {
                 0 => format!("{} / {}", session.completed_files, session.total_files),
                 failed => {
-                    let failed = format!("{failed} {}", either(language, "hata", "failed"));
+                    let failed = counted(language, failed, "{n} hata", "{n} failed", "{n} failed");
                     format!("{} / {}, {failed}", session.completed_files, session.total_files)
                 }
             }
@@ -316,10 +319,11 @@ impl HistoryPage {
         let extension = if format == "checksum" { "xxh3" } else { &format }.to_string();
         let name = format!("DeepNodeCopy_History_{}.{extension}", id.get(..8).unwrap_or(&id));
         let (owner, state) = (details.hwnd().map(|hwnd| hwnd.0 as isize), details.state.clone());
+        let language = details.code();
         std::thread::spawn(move || {
             let saved = dialog::save_file(owner, &name, &extension).and_then(|path| {
                 let Some(path) = path else { return Ok(()) };
-                let report = tauri::async_runtime::block_on(crate::export_history_session(&state, session, format))?;
+                let report = tauri::async_runtime::block_on(crate::export_history_session(&state, session, format, language))?;
                 std::fs::write(path, report).map_err(|e| e.to_string())
             });
             if let Err(e) = saved {
@@ -360,7 +364,7 @@ fn outcome(status: &str) -> Outcome {
 }
 
 /// A state that is not an outcome yet, or never became one.
-fn other_outcome<'a>(status: &'a str, language: &str) -> &'a str {
+pub fn other_outcome<'a>(status: &'a str, language: &str) -> &'a str {
     match status {
         "in_progress" | "copying" | "verifying" => either(language, "Sürüyor", "Running"),
         "interrupted" => either(language, "Yarıda kaldı", "Interrupted"),
@@ -417,13 +421,13 @@ fn day_name(day: NaiveDate, today: NaiveDate, language: &str) -> String {
     match (today - day).num_days() {
         0 => either(language, "Bugün", "Today").to_string(),
         1 => either(language, "Dün", "Yesterday").to_string(),
-        _ => day.format(if language == "tr" { "%d.%m.%Y" } else { "%-d %b %Y" }).to_string(),
+        _ => day.format(if language == "en" { "%-d %b %Y" } else { day_format(language) }).to_string(),
     }
 }
 
 fn session_row(session: &SessionRecord, language: &str) -> SessionRow {
     let name = last_part(&session.destination);
-    let files = format!("{} {}", session.total_files, either(language, "dosya", "files"));
+    let files = counted(language, session.total_files, "{n} dosya", "{n} file", "{n} files");
     let facts = [Some(files), Some(format_bytes(size_of(session))), speed_of(session)];
     let time = session.start_time.with_timezone(&chrono::Local);
     SessionRow {
@@ -431,7 +435,7 @@ fn session_row(session: &SessionRecord, language: &str) -> SessionRow {
         name_font: font_for(name, language, "Segoe UI").into(),
         time: time.format(if language == "en" { "%-I:%M %p" } else { "%H:%M" }).to_string().into(),
         share: if session.total_files > 0 { session.completed_files as f32 / session.total_files as f32 } else { 0.0 },
-        summary: facts.into_iter().flatten().collect::<Vec<_>>().join(", ").into(),
+        summary: listed(language, &facts.into_iter().flatten().collect::<Vec<_>>()).into(),
         moved: session.mode == "move",
         outcome: outcome(&session.status),
         outcome_text: other_outcome(&session.status, language).into(),
@@ -454,7 +458,7 @@ fn history_file_row(file: &FileRecord, copied: Option<&str>, language: &str) -> 
         outcome_text: other_outcome(&file.status, language).into(),
         hash: hash.into(),
         copied: !hash.is_empty() && copied == Some(hash),
-        error: file.error_message.as_deref().unwrap_or_default().into(),
+        error: error_text(language, file.error_message.as_deref().unwrap_or_default()).into(),
     }
 }
 
@@ -497,7 +501,7 @@ mod tests {
     #[test]
     fn unfinished_transfers_are_named_in_words() {
         assert_eq!(other_outcome("interrupted", "tr"), "Yarıda kaldı");
-        assert_eq!(other_outcome("in_progress", "de"), "Running");
+        assert_eq!(other_outcome("in_progress", "de"), "Läuft");
         assert_eq!(other_outcome("something new", "tr"), "something new");
     }
 
