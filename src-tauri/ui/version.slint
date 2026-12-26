@@ -37,6 +37,7 @@ export component Version inherits VerticalLayout {
     /// Version that was downloaded in the background and waits for the app to close.
     in property <string> staged;
     callback mail;
+    callback site;
     callback check;
     callback download;
     callback install-staged;
@@ -89,6 +90,16 @@ export component Version inherits VerticalLayout {
             tip: "deepnodestudios@gmail.com";
             outline: Icons.mail;
             clicked => { root.mail(); }
+        }
+    }
+    Rectangle {
+        height: 32px;
+        Button {
+            x: Dir.x(0px, self.width, parent.width);
+            text: "deepnodestudios.net";
+            tip: "https://deepnodestudios.net/deepnodecopy/";
+            outline: Icons.globe;
+            clicked => { root.site(); }
         }
     }
     if root.step == UpdateStep.waiting: VerticalLayout {

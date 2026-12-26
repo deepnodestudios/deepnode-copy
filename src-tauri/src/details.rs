@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deepnode_core::engine::item::{FileItem, FileItemStatus};
@@ -22,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::about::About;
+use crate::curve::{self, Curve};
 use crate::copy_window::{
     conflict_texts, failure_text, format_bytes, format_eta, format_percent, format_speed, labels, phase_text, skipped_text,
     stage_of,
@@ -45,13 +47,8 @@ use crate::{
 /// Logical size the window opens with.
 const SIZE: (f64, f64) = (1180.0, 700.0);
 const REFRESH: Duration = Duration::from_millis(100);
-/// The speed curve has a value for every so much of the way.
-const CURVE_STEP: f32 = 0.004;
-/// Share of the box it uses at the highest speed, which is right below the texts, and the round
-/// corners of the box.
-const CURVE_HEIGHT: f32 = 0.6;
+/// Of the box with the curve.
 const CORNER: f32 = 14.0;
-
 const VERIFY_MODES: [&str; 3] = ["always", "ondifference", "never"];
 const CONFLICT_POLICIES: [&str; 5] = ["ask", "older", "rename", "skip", "overwrite"];
 const FINISH_ACTIONS: [&str; 5] = ["do_nothing", "close_app", "sleep", "hibernate", "shutdown"];
@@ -110,24 +107,6 @@ struct Board {
     search: u32,
 }
 
-/// The speed curves of all transfers.
-#[derive(Default)]
-struct Curves {
-    shown: Option<u64>,
-    of: HashMap<u64, Curve>,
-}
-
-impl Curves {
-    /// The curve on screen; an empty one when nothing has run yet.
-    fn shown(&self) -> Option<&Curve> {
-        self.shown.and_then(|id| self.of.get(&id))
-    }
-
-    fn peak(&self) -> f32 {
-        self.shown().map_or(0.0, |curve| curve.peak)
-    }
-}
-
 pub struct Details {
     pub window: DetailsWindow,
     pub app: AppHandle,
@@ -156,7 +135,8 @@ pub struct Details {
     menu_row: Cell<Option<Row>>,
     properties_of: RefCell<PathBuf>,
 
-    curves: Rc<RefCell<Curves>>,
+    /// The curve on screen.
+    curve: Rc<RefCell<Arc<Mutex<Curve>>>>,
     asking_about: Cell<Option<(u64, u64)>>,
     /// Dropped files come one by one.
     dropped: RefCell<Vec<String>>,
@@ -189,12 +169,11 @@ impl Details {
         let jobs = Rc::new(VecModel::default());
         window.set_jobs(ModelRc::from(jobs.clone()));
         window.set_preparing(true);
-        let curves = Rc::new(RefCell::new(Curves::default()));
+        let curve = Rc::new(RefCell::new(Arc::<Mutex<Curve>>::default()));
         window.on_speed_curve({
-            let curves = curves.clone();
+            let curve = curve.clone();
             move |width, height, closed, mirrored, _| {
-                let curves = curves.borrow();
-                curves.shown().map_or(String::new(), |curve| curve.outline(width, height, closed, mirrored)).into()
+                curve::read(&curve.borrow()).outline((width, height), closed, mirrored, CORNER).into()
             }
         });
         connect(&window);
@@ -222,7 +201,7 @@ impl Details {
             was_paused: Cell::new(false),
             menu_row: Cell::new(None),
             properties_of: RefCell::default(),
-            curves,
+            curve,
             asking_about: Cell::new(None),
             dropped: RefCell::default(),
             last_press: Cell::new(None),
@@ -350,7 +329,6 @@ impl Details {
             self.turn_to(new, &list);
         }
         self.boards.borrow_mut().retain(|id, _| id.is_none_or(is_listed));
-        self.curves.borrow_mut().of.retain(|id, _| is_listed(*id));
         self.glances.borrow_mut().retain(|id, _| is_listed(*id));
         self.show_jobs(&list, language);
 
@@ -363,20 +341,12 @@ impl Details {
 
     /// Notes how far every transfer is, whether its files are shown or not.
     fn look_at(&self, list: &[Listed]) {
-        let (mut glances, mut curves) = (self.glances.borrow_mut(), self.curves.borrow_mut());
+        let mut glances = self.glances.borrow_mut();
         for line in list {
             let id = line.transfer.id;
             // Held for longer only while a finished transfer is written to the history.
             let Ok(now) = line.transfer.state.try_lock() else { continue };
             glances.insert(id, Glance::of(&now));
-            let curve = curves.of.entry(id).or_default();
-            if curve.run != now.number {
-                *curve = Curve { run: now.number, ..Default::default() };
-            }
-            if line.phase == Phase::Running && now.status == "transferring" {
-                let speed = if now.phase.is_some() { 0 } else { now.stats.current_speed_bps };
-                curve.add(share_of(&now.stats), speed as f32);
-            }
         }
     }
 
@@ -436,7 +406,6 @@ impl Details {
         self.window.set_destination(board.destination.into());
         self.search.set(board.search);
         self.desk.replace(board.desk);
-        self.curves.borrow_mut().shown = next;
         self.asking_about.set(None);
         self.window.set_asking(false);
         self.window.set_dialog(Dialog::None);
@@ -492,11 +461,10 @@ impl Details {
         let desk = self.desk.borrow();
         let stats = if follows { transfer.stats.clone() } else { totals(desk.files()) };
         let share = share_of(&stats);
+        self.curve.replace(shown.curve.clone());
         let has_run = follows && matches!(stage, Stage::Completed | Stage::Failed | Stage::Canceled);
         if has_run || (follows && stage == Stage::Paused) {
-            if let Some(curve) = self.curves.borrow_mut().of.get_mut(&shown.id) {
-                curve.finish(share);
-            }
+            curve::read(&shown.curve).finish(share);
         }
         if follows && (active || self.was_active.replace(active) != active) {
             self.was_active.set(active);
@@ -517,7 +485,7 @@ impl Details {
                 let (done, all) = (format_bytes(stats.transferred_bytes), format_bytes(stats.total_bytes));
                 let average = format!("{} {}", t("ortalama", "average"), format_speed(stats.average_speed_bps));
                 // Unknown when the window was opened only afterwards.
-                let peak = match self.curves.borrow().peak() {
+                let peak = match curve::read(&shown.curve).peak {
                     peak if peak > 0.0 => format!(", {} {}", t("en yüksek", "peak"), format_speed(peak as u64)),
                     _ => String::new(),
                 };
@@ -547,7 +515,7 @@ impl Details {
             speed: doing.into(),
             average: format_speed(stats.average_speed_bps).into(),
             // Unknown at first when the window opens during a transfer.
-            peak: match self.curves.borrow().peak() {
+            peak: match curve::read(&shown.curve).peak {
                 peak if peak > 0.0 => format_speed(peak as u64).into(),
                 _ => "-".into(),
             },
@@ -1349,7 +1317,7 @@ fn list_headline(desk: &Desk, size: u64, language: &str) -> String {
     }
 }
 
-fn share_of(stats: &deepnode_core::engine::stats::TransferStats) -> f32 {
+pub fn share_of(stats: &deepnode_core::engine::stats::TransferStats) -> f32 {
     stats.overall_percentage.clamp(0.0, 100.0) / 100.0
 }
 
@@ -1531,64 +1499,6 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
     }
 }
 
-/// The speed at every point of the way.
-#[derive(Default)]
-struct Curve {
-    /// Which run of its transfer it belongs to.
-    run: u64,
-    /// Share of the bytes from 0 to 1, and bytes per second there.
-    points: Vec<(f32, f32)>,
-    peak: f32,
-}
-
-impl Curve {
-    fn add(&mut self, share: f32, speed: f32) {
-        self.peak = self.peak.max(speed);
-        let before = self.points.len().checked_sub(2).map(|i| self.points[i].0);
-        match self.points.last_mut() {
-            Some(last) if share < last.0 => {} // a retry begins earlier; its files are not in order
-            // The last point moves along until it is far enough from the one before.
-            Some(last) if before.is_some_and(|before| share - before < CURVE_STEP) => {
-                *last = (share, last.1 * 0.7 + speed * 0.3);
-            }
-            _ => self.points.push((share, speed)),
-        }
-    }
-
-    /// Goes on to where the transfer stands: the last files are quicker than the updates.
-    fn finish(&mut self, share: f32) -> bool {
-        let last = self.points.last().copied().filter(|last| last.0 < share);
-        self.points.extend(last.map(|last| (share, last.1)));
-        last.is_some()
-    }
-
-    /// In pixels, in the lower part of the box: the texts are above it. `mirrored` starts on the right.
-    fn outline(&self, width: f32, height: f32, closed: bool, mirrored: bool) -> String {
-        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else { return String::new() };
-        if self.points.len() < 2 {
-            return String::new();
-        }
-        let highest = self.points.iter().map(|point| point.1).fold(50.0 * 1_048_576.0, f32::max);
-        let x = |share: f32| if mirrored { width - share * width } else { share * width };
-        let rise = |speed: f32| speed / highest * height * CURVE_HEIGHT;
-        let mut outline = String::new();
-        for (i, &(share, speed)) in self.points.iter().enumerate() {
-            let letter = if i == 0 { 'M' } else { 'L' };
-            outline += &format!("{letter}{:.1} {:.1} ", x(share), height - rise(speed));
-        }
-        if closed {
-            // Down, back along the lower edge and up again, around the corners of the box.
-            let inwards = if mirrored { -1.0 } else { 1.0 };
-            let corner = |share: f32, speed| (CORNER - share * width).min(rise(speed)).clamp(0.0, last.0 * width / 2.0);
-            let (front, behind) = (corner(1.0 - last.0, last.1), corner(first.0, first.1));
-            let (end, start) = (x(last.0), x(first.0));
-            outline += &format!("L{end:.1} {:.1} Q{end:.1} {height:.1} {:.1} {height:.1} ", height - front, end - inwards * front);
-            outline += &format!("L{:.1} {height:.1} Q{start:.1} {height:.1} {start:.1} {:.1} Z", start + inwards * behind, height - behind);
-        }
-        outline
-    }
-}
-
 /// A number the way the language writes it: 1.234.567 or 1,234,567.
 fn grouped(number: u64, language: &str) -> String {
     let digits = number.to_string();
@@ -1692,34 +1602,6 @@ mod tests {
         assert_eq!(row(Phase::Over, "completed", &|g| g.stats.failed_files = 2).note, "2 dosya aktarılamadı");
         assert_eq!(row(Phase::Over, "canceled", &same).state, JobState::Canceled);
         assert_eq!(row(Phase::Over, "completed", &same).note, "Bitti");
-    }
-
-    #[test]
-    fn the_speed_curve_goes_as_far_as_the_transfer() {
-        let mut curve = Curve::default();
-        assert_eq!(curve.outline(200.0, 100.0, true, false), "");
-        curve.add(0.0, 0.0);
-        curve.add(0.5, 100.0 * 1_048_576.0);
-        assert_eq!(curve.outline(200.0, 100.0, false, false), "M0.0 100.0 L100.0 40.0 ");
-        assert_eq!(curve.outline(200.0, 100.0, false, true), "M200.0 100.0 L100.0 40.0 ");
-        let closed = curve.outline(200.0, 100.0, true, false);
-        assert!(closed.ends_with("L100.0 100.0 Q100.0 100.0 100.0 100.0 L0.0 100.0 Q0.0 100.0 0.0 100.0 Z"), "{closed}");
-        curve.add(1.0, 100.0 * 1_048_576.0);
-        assert!(curve.outline(200.0, 100.0, true, false).contains("L200.0 86.0 Q200.0 100.0 186.0 100.0 "));
-    }
-
-    #[test]
-    fn the_speed_curve_stays_small_during_long_transfers() {
-        let mut curve = Curve::default();
-        (0..=100_000).for_each(|i| curve.add(i as f32 / 100_000.0, i as f32));
-        assert!(curve.points.len() < 300, "{} points", curve.points.len());
-        assert_eq!((curve.points.last().unwrap().0, curve.peak), (1.0, 100_000.0));
-        curve.add(0.2, 5.0);
-        assert_eq!(curve.points.last().unwrap().0, 1.0);
-        assert!(!curve.finish(1.0));
-        let mut short = Curve::default();
-        short.add(0.3, 7.0);
-        assert!(short.finish(1.0) && short.points[1] == (1.0, 7.0));
     }
 
     #[test]

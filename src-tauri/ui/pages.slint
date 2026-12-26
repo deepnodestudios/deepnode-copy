@@ -116,6 +116,7 @@ export component SettingsPage inherits Rectangle {
     callback register-menu;
     callback unregister-menu;
     callback update-mail;
+    callback open-site;
     callback update-check;
     callback update-download;
     callback update-install-staged;
@@ -259,6 +260,7 @@ export component SettingsPage inherits Rectangle {
                     percent: root.update-percent;
                     staged: root.update-staged;
                     mail => { root.update-mail(); }
+                    site => { root.open-site(); }
                     check => { root.update-check(); }
                     download => { root.update-download(); }
                     install-staged => { root.update-install-staged(); }

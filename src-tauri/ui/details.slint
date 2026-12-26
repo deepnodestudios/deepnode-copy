@@ -221,6 +221,7 @@ export component DetailsWindow inherits Window {
     callback history-copy-hash(int);
 
     callback update-mail;
+    callback open-site;
     callback update-check;
     callback update-download;
     callback update-install-staged;
@@ -442,6 +443,7 @@ export component DetailsWindow inherits Window {
                     register-menu => { root.register-menu(); }
                     unregister-menu => { root.unregister-menu(); }
                     update-mail => { root.update-mail(); }
+                    open-site => { root.open-site(); }
                     update-check => { root.update-check(); }
                     update-download => { root.update-download(); }
                     update-install-staged => { root.update-install-staged(); }

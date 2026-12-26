@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, Mutex};
 mod about;
 mod clipboard;
 mod copy_window;
+mod curve;
 mod desk;
 mod details;
 mod dialog;
@@ -165,6 +166,7 @@ pub struct Transfer {
     last_folders: Arc<Mutex<FolderPlan>>,
     conflict_sender: Arc<Mutex<Option<tokio::sync::oneshot::Sender<ConflictResolutionChoice>>>>,
     pub state: Arc<Mutex<CurrentTransferState>>,
+    pub curve: Arc<std::sync::Mutex<curve::Curve>>,
 }
 
 impl Transfer {
@@ -183,6 +185,7 @@ impl Transfer {
     pub fn reset_controls(&self) {
         self.pause_flag.store(false, Ordering::SeqCst);
         self.cancel_flag.store(false, Ordering::SeqCst);
+        *curve::read(&self.curve) = Default::default();
     }
 
     /// Lets the engine stop: raises the flag and answers a question it may be waiting for.
@@ -1519,6 +1522,7 @@ async fn follow_transfer(
                 cur.active_conflict = Some(info.clone());
             }
             EngineEvent::ProgressUpdated(stats) => {
+                curve::read(&transfer.curve).add(stats.overall_percentage.clamp(0.0, 100.0) / 100.0, stats.current_speed_bps as f32);
                 cur.stats = stats.clone();
             }
             EngineEvent::FileStarted(item) => {

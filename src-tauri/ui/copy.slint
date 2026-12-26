@@ -62,6 +62,9 @@ export component CopyWindow inherits Window {
     in-out property <bool> apply-to-all;
     /// The pointer rests on the window, which keeps it open.
     in property <bool> held;
+    /// The speed along the way; the number changes with every new value.
+    in property <int> speed-version;
+    pure callback speed-curve(/* width */ float, /* height */ float, /* closed */ bool, /* mirrored */ bool, /* version */ int) -> string;
     /// "1 / 2" while several transfers run: which one this is.
     in property <string> place;
 
@@ -104,6 +107,17 @@ export component CopyWindow inherits Window {
                 accessible-value: round(root.transfer.fraction * 100);
                 accessible-value-minimum: 0;
                 accessible-value-maximum: 100;
+            }
+            for closed in root.stage == Stage.idle ? [] : [true, false]: Path {
+                private property <color> tone: root.stage == Stage.paused ? Look.hold : root.stage == Stage.canceled || root.stage == Stage.failed ? Look.bad : Look.good;
+                width: 560px;
+                height: 150px;
+                viewbox-width: 560;
+                viewbox-height: 150;
+                commands: root.speed-curve(560, 150, closed, Dir.rtl, root.speed-version);
+                fill: !closed ? transparent : root.stage == Stage.paused ? Look.hold-fill : root.stage == Stage.canceled || root.stage == Stage.failed ? Look.bad-fill : Look.good-fill;
+                stroke: closed ? transparent : self.tone.with-alpha(0.55);
+                stroke-width: closed ? 0px : 2px;
             }
             // The edge of the filling
             if root.stage != Stage.idle && root.transfer.fraction > 0 && root.transfer.fraction < 1: Rectangle {

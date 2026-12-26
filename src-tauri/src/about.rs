@@ -25,6 +25,11 @@ pub struct About {
 
 impl About {
     pub fn new(window: &DetailsWindow) -> Self {
+        window.on_open_site(|| {
+            if let Err(e) = crate::open_external_url("https://deepnodestudios.net/deepnodecopy/") {
+                log_engine(&format!("the web site could not be opened: {e}"));
+            }
+        });
         window.on_update_mail(|| {
             if let Err(e) = crate::open_external_url("mailto:deepnodestudios@gmail.com") {
                 log_engine(&format!("the mail program could not be opened: {e}"));

@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, SetForegroundWindow, WindowFromPoint, GA_ROOTOWNER,
 };
 
+use crate::curve;
 use crate::jobs::{self, Others, Phase};
 use crate::screens::{self, Screen};
 use crate::texts::{self, counted, day_format, either as in_language, font_for, Strings};
@@ -199,6 +200,7 @@ impl Follower {
             self.followed.replace(next.clone());
         }
         let place = running.iter().position(|transfer| transfer.id == self.followed.borrow().id);
+        self.window.set_speed_version(self.window.get_speed_version() + 1);
         self.window.set_place(match place {
             Some(place) if running.len() > 1 => format!("{} / {}", place + 1, running.len()).into(),
             _ => Default::default(),
@@ -293,6 +295,14 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
 
     window.on_pause_or_resume(|| with_followed(|transfer| block_on(crate::toggle_pause(&transfer))));
     window.on_skip(|| with_followed(|transfer| crate::skip_current(&transfer)));
+    // Asked while the window is drawn.
+    window.on_speed_curve(|width, height, closed, mirrored, _| {
+        let mut outline = slint::SharedString::default();
+        with_followed(|transfer| {
+            outline = curve::read(&transfer.curve).outline((width, height), closed, mirrored, 0.0).into();
+        });
+        outline
+    });
     window.on_turn(|| ui_thread::with(|windows| windows.copy.turn()));
     window.on_cancel({
         let (app, state) = (app.clone(), state.clone());
