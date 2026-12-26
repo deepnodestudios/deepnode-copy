@@ -703,6 +703,7 @@ async fn change_over(app: &AppHandle, state: &AppState, update: Update) {
         let waiting: Vec<Job> = waiting.map(|entry| (*entry.job).clone()).collect();
         jobs.late.extend(waiting);
     }
+    crate::REOPEN_AFTER_UPDATE.store(update == Update::Staged, Ordering::SeqCst);
     crate::finish_closing(app.clone(), state.clone()).await;
 }
 

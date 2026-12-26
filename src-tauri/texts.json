@@ -24,7 +24,7 @@
     "update_available": "Yeni sürüm mevcut:",
     "download_install": "İndir ve Yükle",
     "downloading": "İndiriliyor... %{n}",
-    "install_started": "Kurulum başlatıldı...",
+    "install_started": "Güncelleme kuruluyor. Program birazdan yeniden açılır.",
     "update_error": "Güncelleme kontrolü başarısız.",
     "retry_download": "Tekrar Dene"
   },
@@ -53,7 +53,7 @@
     "update_available": "New version available:",
     "download_install": "Download & Install",
     "downloading": "Downloading... {n}%",
-    "install_started": "Installation started...",
+    "install_started": "Installing the update. The app opens again in a moment.",
     "update_error": "Update check failed.",
     "retry_download": "Retry"
   },
@@ -82,7 +82,7 @@
     "update_available": "Neue Version verfügbar:",
     "download_install": "Herunterladen & Installieren",
     "downloading": "Wird heruntergeladen... {n}%",
-    "install_started": "Installation gestartet...",
+    "install_started": "Das Update wird installiert. Das Programm öffnet sich gleich wieder.",
     "update_error": "Update-Prüfung fehlgeschlagen.",
     "retry_download": "Wiederholen"
   },
@@ -111,7 +111,7 @@
     "update_available": "Nueva versión disponible:",
     "download_install": "Descargar e instalar",
     "downloading": "Descargando... {n}%",
-    "install_started": "Instalación iniciada...",
+    "install_started": "Instalando la actualización. El programa se abrirá de nuevo enseguida.",
     "update_error": "Error al buscar actualizaciones.",
     "retry_download": "Reintentar"
   },
@@ -140,7 +140,7 @@
     "update_available": "Nouvelle version disponible :",
     "download_install": "Télécharger et installer",
     "downloading": "Téléchargement en cours... {n}%",
-    "install_started": "Installation commencée...",
+    "install_started": "Installation de la mise à jour. Le programme va se rouvrir dans un instant.",
     "update_error": "Échec de la recherche de mise à jour.",
     "retry_download": "Réessayer"
   },
@@ -169,7 +169,7 @@
     "update_available": "Nuova versione disponibile:",
     "download_install": "Scarica e installa",
     "downloading": "Download in corso... {n}%",
-    "install_started": "Installazione avviata...",
+    "install_started": "Installazione dell'aggiornamento. Il programma si riaprirà tra poco.",
     "update_error": "Controllo aggiornamenti non riuscito.",
     "retry_download": "Riprova"
   },
@@ -198,7 +198,7 @@
     "update_available": "Nova versão disponível:",
     "download_install": "Baixar e instalar",
     "downloading": "Baixando... {n}%",
-    "install_started": "Instalação iniciada...",
+    "install_started": "Instalando a atualização. O programa abrirá novamente em instantes.",
     "update_error": "Falha ao verificar atualizações.",
     "retry_download": "Tentar novamente"
   },
@@ -227,7 +227,7 @@
     "update_available": "Доступна новая версия:",
     "download_install": "Скачать и установить",
     "downloading": "Загрузка... {n}%",
-    "install_started": "Установка началась...",
+    "install_started": "Устанавливается обновление. Программа скоро откроется снова.",
     "update_error": "Ошибка проверки обновлений.",
     "retry_download": "Повторить"
   },
@@ -256,7 +256,7 @@
     "update_available": "新しいバージョンが利用可能です:",
     "download_install": "ダウンロードしてインストール",
     "downloading": "ダウンロード中... {n}%",
-    "install_started": "インストールを開始しました...",
+    "install_started": "更新をインストールしています。まもなくプログラムがもう一度開きます。",
     "update_error": "更新の確認に失敗しました。",
     "retry_download": "再試行"
   },
@@ -285,7 +285,7 @@
     "update_available": "새 버전 사용 가능:",
     "download_install": "다운로드 및 설치",
     "downloading": "다운로드 중... {n}%",
-    "install_started": "설치가 시작되었습니다...",
+    "install_started": "업데이트를 설치하고 있습니다. 잠시 후 프로그램이 다시 열립니다.",
     "update_error": "업데이트 확인 실패.",
     "retry_download": "다시 시도"
   },
@@ -314,7 +314,7 @@
     "update_available": "有新版本可用：",
     "download_install": "下载并安装",
     "downloading": "正在下载... {n}%",
-    "install_started": "安装已开始...",
+    "install_started": "正在安装更新，程序稍后会重新打开。",
     "update_error": "检查更新失败。",
     "retry_download": "重试"
   },
@@ -343,7 +343,7 @@
     "update_available": "有新版本可用：",
     "download_install": "下載並安裝",
     "downloading": "正在下載... {n}%",
-    "install_started": "安裝已開始...",
+    "install_started": "正在安裝更新，程式稍後會重新開啟。",
     "update_error": "檢查更新失敗。",
     "retry_download": "重試"
   },
@@ -372,7 +372,7 @@
     "update_available": "يتوفر إصدار جديد:",
     "download_install": "تنزيل وتثبيت",
     "downloading": "جارٍ التنزيل... {n}٪",
-    "install_started": "بدأ التثبيت...",
+    "install_started": "يجري تثبيت التحديث. سيُفتح البرنامج مجددًا بعد لحظات.",
     "update_error": "فشل التحقق من التحديثات.",
     "retry_download": "إعادة المحاولة"
   },
@@ -401,7 +401,7 @@
     "update_available": "नया संस्करण उपलब्ध है:",
     "download_install": "डाउनलोड और इंस्टॉल करें",
     "downloading": "डाउनलोड हो रहा है... {n}%",
-    "install_started": "स्थापना प्रारंभ हुई...",
+    "install_started": "अपडेट इंस्टॉल हो रहा है। प्रोग्राम थोड़ी देर में फिर खुलेगा।",
     "update_error": "अपडेट जांच विफल रही।",
     "retry_download": "पुनः प्रयास करें"
   },
@@ -430,7 +430,7 @@
     "update_available": "Dostępna nowa wersja:",
     "download_install": "Pobierz i zainstaluj",
     "downloading": "Pobieranie... {n}%",
-    "install_started": "Rozpoczęto instalację...",
+    "install_started": "Trwa instalowanie aktualizacji. Program zaraz otworzy się ponownie.",
     "update_error": "Nie udało się sprawdzić aktualizacji.",
     "retry_download": "Ponów"
   },
@@ -459,7 +459,7 @@
     "update_available": "Nieuwe versie beschikbaar:",
     "download_install": "Downloaden en installeren",
     "downloading": "Downloaden... {n}%",
-    "install_started": "Installatie gestart...",
+    "install_started": "De update wordt geïnstalleerd. Het programma opent zo weer.",
     "update_error": "Updatecontrole mislukt.",
     "retry_download": "Opnieuw proberen"
   },
@@ -488,7 +488,7 @@
     "update_available": "Ny version tillgänglig:",
     "download_install": "Ladda ner och installera",
     "downloading": "Laddar ner... {n}%",
-    "install_started": "Installationen har startat...",
+    "install_started": "Uppdateringen installeras. Programmet öppnas snart igen.",
     "update_error": "Kunde inte söka efter uppdateringar.",
     "retry_download": "Försök igen"
   },
@@ -517,7 +517,7 @@
     "update_available": "Доступна нова версія:",
     "download_install": "Завантажити та встановити",
     "downloading": "Завантаження... {n}%",
-    "install_started": "Встановлення розпочато...",
+    "install_started": "Встановлюється оновлення. Програма незабаром відкриється знову.",
     "update_error": "Не вдалося перевірити оновлення.",
     "retry_download": "Повторити"
   },
@@ -546,7 +546,7 @@
     "update_available": "Đã có phiên bản mới:",
     "download_install": "Tải xuống & Cài đặt",
     "downloading": "Đang tải xuống... {n}%",
-    "install_started": "Đã bắt đầu cài đặt...",
+    "install_started": "Đang cài đặt bản cập nhật. Chương trình sẽ mở lại sau giây lát.",
     "update_error": "Kiểm tra cập nhật thất bại.",
     "retry_download": "Thử lại"
   },
@@ -575,7 +575,7 @@
     "update_available": "Versi baru tersedia:",
     "download_install": "Unduh & Pasang",
     "downloading": "Mengunduh... {n}%",
-    "install_started": "Pemasangan dimulai...",
+    "install_started": "Pembaruan sedang dipasang. Program akan terbuka lagi sebentar lagi.",
     "update_error": "Gagal memeriksa pembaruan.",
     "retry_download": "Coba lagi"
   }

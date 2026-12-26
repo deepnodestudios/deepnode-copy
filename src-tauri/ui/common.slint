@@ -131,6 +131,8 @@ export component Button inherits FocusScope {
     private property <length> before-text: root.icon-size == 0px ? 0px : root.icon-size + 6px;
     private property <length> content: root.text == "" ? root.icon-size : root.before-text + label.preferred-width;
 
+    /// The pointer is on it, and so no longer on what lies below.
+    out property <bool> hovered: touch.has-hover;
     /// As wide as its text, for buttons with a width of their own.
     out property <length> preferred-content: root.content + 2 * root.inset;
     width: root.preferred-content;

@@ -2190,6 +2190,7 @@ fn apply_silent_update_on_exit() {
         return;
     }
 
+    let reopen = REOPEN_AFTER_UPDATE.load(Ordering::SeqCst);
     log_engine(&format!(
         "apply_silent_update_on_exit: applying silent update to v{} in background without displaying any window",
         target_version
@@ -2205,10 +2206,12 @@ fn apply_silent_update_on_exit() {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         } else {
-            let _ = std::process::Command::new(&update_file)
-                .arg("/S")
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            let mut installer = std::process::Command::new(&update_file);
+            installer.arg("/S").creation_flags(CREATE_NO_WINDOW);
+            if reopen {
+                installer.arg("/R");
+            }
+            let _ = installer.spawn();
         }
     } else {
         if let Ok(cur_exe) = std::env::current_exe() {
@@ -2219,6 +2222,9 @@ fn apply_silent_update_on_exit() {
                     let _ = std::fs::remove_file(&update_file);
                     let _ = std::fs::remove_file(&json_path);
                     log_engine("apply_silent_update_on_exit: portable in-place swap complete");
+                    if reopen {
+                        let _ = std::process::Command::new(&cur_exe).spawn();
+                    }
                 } else {
                     let _ = std::fs::rename(&old_exe, &cur_exe);
                 }
@@ -2697,6 +2703,8 @@ pub async fn start_update_download(url: String) -> Result<(), String> {
 
 /// The update the user downloaded is being installed; one that came in the background is not needed.
 static INSTALLER_STARTED: AtomicBool = AtomicBool::new(false);
+/// The user asked for the update that waits for the app to close, and expects the app to come back.
+pub static REOPEN_AFTER_UPDATE: AtomicBool = AtomicBool::new(false);
 
 /// Starts the installer that was downloaded. The app has to end then, see `jobs::install_update`.
 pub fn install_app_update() -> Result<(), String> {
@@ -2748,7 +2756,8 @@ pub fn install_app_update() -> Result<(), String> {
                     windows::Win32::Foundation::HWND(std::ptr::null_mut()),
                     verb,
                     windows::core::PCWSTR(path_wide.as_ptr()),
-                    windows::core::PCWSTR::null(),
+                    // Without its pages; `/R` opens the new version when it is done.
+                    windows::core::w!("/S /R"),
                     windows::core::PCWSTR::null(),
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
                 );
@@ -3366,6 +3375,9 @@ fn check_single_instance(raw_args: &[String]) -> bool {
         Err(panic) => log_engine(&format!("Tauri application panicked in run: {:?}", panic)),
     }
 }
+
+#[cfg(test)]
+mod ui_tests;
 
 #[cfg(test)]
 mod cli_args_tests {

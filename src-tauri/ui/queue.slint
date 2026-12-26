@@ -68,8 +68,11 @@ component Row inherits Columns {
         : root.file.state == RowState.skipped ? Look.hold
         : Look.faint;
 
+    /// Also on the controls of the row, which take the pointer from it.
+    private property <bool> under-pointer: touch.has-hover || tick.has-hover || more.hovered;
+
     height: 36px;
-    background: root.file.selected && !root.folder ? Look.raised : touch.has-hover || more.over ? Look.raised.with-alpha(0.5) : transparent;
+    background: root.file.selected && !root.folder ? Look.raised : root.under-pointer ? Look.raised.with-alpha(0.5) : transparent;
     accessible-role: list-item;
     accessible-label: root.file.name;
     accessible-description: root.file.note;
@@ -164,13 +167,12 @@ component Row inherits Columns {
         font-weight: root.current ? 600 : 400;
     }
     more := QuietButton {
-        out property <bool> over: false;
         x: Dir.x(root.width - self.width - 12px, self.width, root.width);
         width: 28px;
         height: 26px;
         inset: 6px;
         icon-size: 16px;
-        opacity: touch.has-hover || self.has-focus || root.file.selected ? 1 : 0;
+        opacity: root.under-pointer || self.has-focus || root.file.selected ? 1 : 0;
         hover-color: Look.hover;
         tip: Say.t("İşlemler", "Actions");
         outline: Icons.more;
