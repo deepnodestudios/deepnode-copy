@@ -177,6 +177,12 @@ impl Desk {
         self.rebuild();
     }
 
+    /// For the next transfer, whose list this becomes.
+    pub fn hand_over(&mut self) {
+        (self.seen, self.follows) = (0, false);
+        self.forget_selection();
+    }
+
     pub fn clear(&mut self) {
         *self = Self { seen: self.seen, ..Self::default() };
     }
@@ -233,8 +239,8 @@ impl Desk {
         if !self.follows {
             return None;
         }
-        if transfer.status == "idle" {
-            self.follows = false; // it could not start
+        if transfer.files.is_empty() && matches!(transfer.status.as_str(), "failed" | "canceled") {
+            self.follows = false; // it could not start: the list is the user's again
             return Some(Change::List);
         }
         if transfer.files.is_empty() && transfer.status == "scanning" {
@@ -605,8 +611,8 @@ mod tests {
         assert_eq!(desk.files().len(), 3);
         assert_eq!(desk.excluded().len(), 1, "still counts when the same list is copied again");
         // It could not start: the list is the user's again.
-        assert_eq!(desk.follow(&transfer(1, "idle", vec![], &sources)), Some(Change::List));
-        assert_eq!(desk.follow(&transfer(1, "idle", vec![], &sources)), None);
+        assert_eq!(desk.follow(&transfer(1, "failed", vec![], &sources)), Some(Change::List));
+        assert_eq!(desk.follow(&transfer(1, "failed", vec![], &sources)), None);
         assert_eq!(desk.files().len(), 3);
     }
 

@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::{copy_window, details, log_engine, AppState, CurrentTransferState};
+use crate::jobs::{Glance, Mood, Overview};
+use crate::{copy_window, details, log_engine, AppState};
 
 /// The installer gives the Start menu shortcut the same one, so both share a taskbar button.
 const APP_ID: PCWSTR = w!("com.deepnode.copy");
@@ -58,22 +59,27 @@ enum Fill {
     Glow { center: f32 },
 }
 
-fn fill_of(transfer: &CurrentTransferState, elapsed: Duration) -> Option<Fill> {
+fn fill_of(all: Overview, elapsed: Duration) -> Option<Fill> {
     // Never without any colour: that a transfer runs has to be visible from the start.
-    let share = (transfer.stats.overall_percentage / 100.0).clamp(0.05, 1.0);
-    match transfer.status.as_str() {
-        "paused" => Some(Fill::Part { color: YELLOW, share }),
-        // Waits for an answer, often before anything was copied: must not be overlooked.
-        "transferring" if transfer.active_conflict.is_some() => Some(Fill::Part { color: YELLOW, share: 1.0 }),
-        "transferring" => Some(Fill::Part { color: GREEN, share }),
-        "scanning" => {
+    let share = all.share.clamp(0.05, 1.0);
+    match all.mood {
+        Mood::Nothing => None,
+        Mood::Paused => Some(Fill::Part { color: YELLOW, share }),
+        // Often before anything was copied: must not be overlooked.
+        Mood::Asking => Some(Fill::Part { color: YELLOW, share: 1.0 }),
+        Mood::Running => Some(Fill::Part { color: GREEN, share }),
+        Mood::Scanning => {
             let cycle = (elapsed.as_secs_f32() / GLOW_CYCLE.as_secs_f32()).fract();
             Some(Fill::Glow { center: cycle * (1.0 + 2.0 * GLOW_REACH) - GLOW_REACH })
         }
-        "failed" => Some(Fill::Part { color: RED, share: 1.0 }),
-        "completed" if transfer.stats.failed_files > 0 => Some(Fill::Part { color: RED, share: 1.0 }),
-        _ => None,
+        Mood::Failed => Some(Fill::Part { color: RED, share: 1.0 }),
     }
+}
+
+fn overview(state: &AppState) -> Overview {
+    let list = state.jobs().list();
+    let glances: Vec<Glance> = list.iter().map(|line| Glance::of(&line.transfer.state.blocking_lock())).collect();
+    Overview::of(list.iter().zip(&glances).map(|(line, glance)| (line.phase, line.recent, glance)))
 }
 
 /// Follows the transfers for as long as the app runs. Needs a thread of its own.
@@ -87,7 +93,7 @@ pub fn run(state: AppState) {
         let since = Instant::now();
         loop {
             let busy = state.is_busy();
-            let fill = fill_of(&state.transfer_state.blocking_lock(), since.elapsed());
+            let fill = fill_of(overview(&state), since.elapsed());
             let windows = [copy_window::handle(), details::handle()];
             unsafe { progress.show(fill, windows.into_iter().flatten()) };
             if !busy && fill.is_none() {
@@ -459,30 +465,24 @@ fn icon_at(icon: RECT, x: i32, y: i32) -> f32 {
 mod tests {
     use super::*;
 
-    fn transfer(status: &str, percent: f32, failed: usize) -> CurrentTransferState {
-        let mut transfer = CurrentTransferState { status: status.into(), ..Default::default() };
-        transfer.stats.overall_percentage = percent;
-        transfer.stats.failed_files = failed;
-        transfer
+    fn fill(mood: Mood, share: f32, ms: u64) -> Option<Fill> {
+        fill_of(Overview { mood, share }, Duration::from_millis(ms))
     }
 
     #[test]
-    fn colour_and_amount_follow_the_transfer() {
-        let fill = |status, percent, failed| fill_of(&transfer(status, percent, failed), Duration::ZERO);
+    fn colour_and_amount_follow_the_transfers() {
         let part = |color, share| Some(Fill::Part { color, share });
-        assert_eq!(fill("transferring", 50.0, 0), part(GREEN, 0.5));
-        assert_eq!(fill("transferring", 0.0, 0), part(GREEN, 0.05));
-        assert_eq!(fill("paused", 100.0, 0), part(YELLOW, 1.0));
-        assert_eq!(fill("completed", 100.0, 1), part(RED, 1.0));
-        assert_eq!(fill("failed", 10.0, 0), part(RED, 1.0));
-        assert_eq!(fill("completed", 100.0, 0), None);
-        assert_eq!(fill("canceled", 40.0, 0), None);
-        assert_eq!(fill("idle", 0.0, 0), None);
+        assert_eq!(fill(Mood::Running, 0.5, 0), part(GREEN, 0.5));
+        assert_eq!(fill(Mood::Running, 0.0, 0), part(GREEN, 0.05));
+        assert_eq!(fill(Mood::Paused, 1.0, 0), part(YELLOW, 1.0));
+        assert_eq!(fill(Mood::Asking, 0.1, 0), part(YELLOW, 1.0));
+        assert_eq!(fill(Mood::Failed, 0.1, 0), part(RED, 1.0));
+        assert_eq!(fill(Mood::Nothing, 1.0, 0), None);
     }
 
     #[test]
     fn a_light_crosses_the_box_while_the_size_is_unknown() {
-        let at = |ms| match fill_of(&transfer("scanning", 0.0, 0), Duration::from_millis(ms)) {
+        let at = |ms| match fill(Mood::Scanning, 0.0, ms) {
             Some(Fill::Glow { center }) => (center * 100.0).round(),
             other => panic!("{other:?}"),
         };

@@ -22,20 +22,22 @@ pub fn take_over(app: AppHandle, state: AppState) {
         }
         if failed_files > 0 {
             popup::show_error(strings, &crate::copy_window::failure_text(failed_files, language));
-        } else if state.transfer_state.blocking_lock().number == 0 {
+        } else if state.jobs().is_empty() {
             popup::show_error(strings, either(language, "Pencere açılamadı.", "The window could not be opened."));
         }
         jobs::close_if_idle(&app, &state);
     }
 }
 
-/// Waits for the running transfer and the jobs behind it, and asks what they need to know. Returns
-/// how many files failed.
+/// Waits for all transfers and asks what they need to know. Returns how many files failed.
 fn follow(app: &AppHandle, state: &AppState, language: &str) -> usize {
-    let (mut worked, mut failed_files) = (state.is_busy(), 0);
     while !state.closing.load(Ordering::SeqCst) {
-        let conflict = state.transfer_state.blocking_lock().active_conflict.clone();
-        if let Some(conflict) = conflict {
+        let transfers = state.jobs().transfers();
+        let question = transfers.into_iter().find_map(|transfer| {
+            let conflict = transfer.state.blocking_lock().active_conflict.clone();
+            conflict.map(|conflict| (transfer, conflict))
+        });
+        if let Some((transfer, conflict)) = question {
             let choices = either(
                 language,
                 "Bu dosya hedefte zaten var.\n\nEvet: üzerine yaz\nHayır: bu dosyayı atla\nİptal: aktarımı iptal et",
@@ -43,22 +45,18 @@ fn follow(app: &AppHandle, state: &AppState, language: &str) -> usize {
             );
             let text = format!("{}\n\n{choices}", conflict.dst_path);
             match popup::message_box(&text, MB_YESNOCANCEL | MB_ICONQUESTION) {
-                IDCANCEL => tauri::async_runtime::block_on(jobs::cancel(app, state)),
+                IDCANCEL => tauri::async_runtime::block_on(jobs::cancel(app, state, transfer.id)),
                 answer => {
                     let action = if answer == IDYES { "overwrite" } else { "skip" };
-                    tauri::async_runtime::block_on(crate::answer_conflict(state, action.to_string(), false));
+                    tauri::async_runtime::block_on(crate::answer_conflict(&transfer, action.to_string(), false));
                 }
             }
         }
-        let busy = state.is_busy();
-        if worked && !busy {
-            failed_files += state.transfer_state.blocking_lock().stats.failed_files;
-        }
-        worked = busy;
-        if !busy && state.jobs().waiting() == 0 {
-            break;
+        let left = state.jobs().others(None);
+        if left.running + left.waiting == 0 {
+            return left.failures;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    failed_files
+    0
 }

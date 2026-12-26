@@ -105,12 +105,12 @@ pub enum FilePhase {
     Verifying { percent: u64 },
 }
 
-/// The running transfer, or the last one.
+/// How far a transfer is, or how it ended.
 #[derive(Clone, Debug, Default)]
 pub struct CurrentTransferState {
-    /// Counts the transfers of this process; 0 before the first one.
+    /// Counts its runs: 0 before the first one, and a retry is another one.
     pub number: u64,
-    /// "idle", "scanning", "transferring", "paused", "completed", "canceled" or "failed"
+    /// "scanning", "transferring", "paused", "completed", "canceled" or "failed"
     pub status: String,
     pub stats: TransferStats,
     pub files: Vec<FileItem>,
@@ -123,7 +123,7 @@ pub struct CurrentTransferState {
 }
 
 impl CurrentTransferState {
-    /// A new transfer: nothing of the last one stays visible.
+    /// A new run: nothing of the last one stays visible.
     pub fn begin(&mut self, sources: &[String], destination: &str) {
         *self = Self {
             number: self.number + 1,
@@ -147,20 +147,54 @@ impl CurrentTransferState {
     }
 }
 
-#[derive(Clone)]
-pub struct AppState {
+/// One transfer of the list: its controls and what is known about it.
+#[derive(Clone, Default)]
+pub struct Transfer {
+    pub id: u64,
     pub pause_flag: Arc<AtomicBool>,
     pub cancel_flag: Arc<AtomicBool>,
     pub skip_flag: Arc<AtomicBool>,
-    /// A transfer has the engine, from before its scan until `jobs::ended`.
-    busy: Arc<AtomicBool>,
-    transfer_claimed: Arc<tokio::sync::Notify>,
-    pub is_worker_running: Arc<AtomicBool>,
-    pub skipped_ids: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    is_worker_running: Arc<AtomicBool>,
+    skipped_ids: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     pub last_failed_items: Arc<Mutex<Vec<FileItem>>>,
     pub last_config: Arc<Mutex<Option<TransferConfig>>>,
-    /// Directory work of the last transfer, so a retried move can still remove emptied folders.
-    pub last_folders: Arc<Mutex<FolderPlan>>,
+    /// Directory work of the last run, so a retried move can still remove emptied folders.
+    last_folders: Arc<Mutex<FolderPlan>>,
+    conflict_sender: Arc<Mutex<Option<tokio::sync::oneshot::Sender<ConflictResolutionChoice>>>>,
+    pub state: Arc<Mutex<CurrentTransferState>>,
+}
+
+impl Transfer {
+    /// Not started yet. Once it is, the scan comes first.
+    pub fn new(id: u64, sources: &[String], destination: &str) -> Self {
+        let state = CurrentTransferState {
+            status: "scanning".to_string(),
+            sources: sources.to_vec(),
+            destination: Some(destination.to_string()),
+            ..Default::default()
+        };
+        Self { id, state: Arc::new(Mutex::new(state)), ..Default::default() }
+    }
+
+    /// A pause or cancel from here on is meant for the run that begins now.
+    pub fn reset_controls(&self) {
+        self.pause_flag.store(false, Ordering::SeqCst);
+        self.cancel_flag.store(false, Ordering::SeqCst);
+    }
+
+    /// Lets the engine stop: raises the flag and answers a question it may be waiting for.
+    async fn signal_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.conflict_sender.lock().await.take() {
+            let _ = tx.send(ConflictResolutionChoice { action: "skip".to_string(), apply_to_all: false });
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    /// Rings when a transfer starts.
+    transfer_claimed: Arc<tokio::sync::Notify>,
     jobs: Arc<std::sync::Mutex<jobs::Jobs>>,
     staged: Arc<std::sync::Mutex<Option<StagedSources>>>,
     screen: Arc<std::sync::Mutex<screens::Screen>>,
@@ -178,24 +212,12 @@ pub struct AppState {
     /// then gets no confirmation and starts its job itself.
     accepts_requests: Arc<tokio::sync::Mutex<bool>>,
     pub db: Arc<Mutex<Option<Database>>>,
-    pub conflict_sender: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<ConflictResolutionChoice>>>>,
-    pub transfer_state: Arc<tokio::sync::Mutex<CurrentTransferState>>,
 }
 
 impl AppState {
     fn new(db: Option<Database>) -> Self {
-        let idle = CurrentTransferState { status: "idle".to_string(), ..Default::default() };
         Self {
-            pause_flag: Default::default(),
-            cancel_flag: Default::default(),
-            skip_flag: Default::default(),
-            busy: Default::default(),
             transfer_claimed: Default::default(),
-            is_worker_running: Default::default(),
-            skipped_ids: Default::default(),
-            last_failed_items: Default::default(),
-            last_config: Default::default(),
-            last_folders: Default::default(),
             jobs: Default::default(),
             staged: Default::default(),
             screen: Default::default(),
@@ -206,8 +228,6 @@ impl AppState {
             received_args: Default::default(),
             accepts_requests: Arc::new(Mutex::new(true)),
             db: Arc::new(Mutex::new(db)),
-            conflict_sender: Default::default(),
-            transfer_state: Arc::new(Mutex::new(idle)),
         }
     }
 
@@ -236,28 +256,9 @@ impl AppState {
         self.pinned.store(pinned, Ordering::SeqCst);
     }
 
+    /// Something is copied or about to be.
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst)
-    }
-
-    /// Keeps transfers from starting until `release_transfer`.
-    pub fn reserve(&self) -> bool {
-        self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-    }
-
-    /// Reserves the engine. A pause or cancel from here on is meant for the new transfer.
-    pub fn claim_transfer(&self) -> bool {
-        let claimed = self.reserve();
-        if claimed {
-            self.pause_flag.store(false, Ordering::SeqCst);
-            self.cancel_flag.store(false, Ordering::SeqCst);
-            self.transfer_claimed.notify_one();
-        }
-        claimed
-    }
-
-    pub fn release_transfer(&self) {
-        self.busy.store(false, Ordering::SeqCst);
+        self.jobs().is_busy()
     }
 }
 
@@ -509,153 +510,76 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
     }
 }
 
-async fn set_paused(state: &AppState, paused: bool) {
-    let mut transfer = state.transfer_state.lock().await;
-    if !transfer.is_active() {
+pub async fn toggle_pause(transfer: &Transfer) {
+    let mut now = transfer.state.lock().await;
+    if !now.is_active() {
         return;
     }
-    state.pause_flag.store(paused, Ordering::SeqCst);
+    let paused = !transfer.pause_flag.fetch_xor(true, Ordering::SeqCst);
     // During the scan the flag alone waits for the first file.
-    if transfer.status != "scanning" {
-        transfer.status = if paused { "paused" } else { "transferring" }.to_string();
+    if now.status != "scanning" {
+        now.status = if paused { "paused" } else { "transferring" }.to_string();
     }
 }
 
-pub async fn toggle_pause(state: &AppState) {
-    let paused = state.pause_flag.load(Ordering::SeqCst);
-    set_paused(state, !paused).await;
-}
-
-fn cleanup_partial_files_slice(_files: &[FileItem], _dest_dir: Option<&Path>) {
-    // Atomic copies write to a .dnpart-* temporary sibling, which the copier removes on
-    // cancel/error and replaces atomically on success. The final dst_path must never be
-    // deleted here: it may be a pre-existing file that the failed copy preserved.
-}
-
-async fn cleanup_partial_transfers(state: &AppState) {
-    let (files, dest_dir) = {
-        let guard = state.transfer_state.lock().await;
-        let dest = guard.destination.as_ref().map(PathBuf::from);
-        (guard.files.clone(), dest)
-    };
-    cleanup_partial_files_slice(&files, dest_dir.as_deref());
-}
-
-#[allow(dead_code)]
-fn cleanup_partial_transfers_sync(state: &AppState) {
-    let (files, dest_dir) = {
-        let guard = state.transfer_state.blocking_lock();
-        let dest = guard.destination.as_ref().map(PathBuf::from);
-        (guard.files.clone(), dest)
-    };
-    cleanup_partial_files_slice(&files, dest_dir.as_deref());
-}
-
-/// Cancels the running transfer and waits until it has wound up.
-pub async fn stop_transfer(state: &AppState) {
-    log_engine("stop_transfer: signaling cancel_flag and cleaning up partial files");
-    state.cancel_flag.store(true, Ordering::SeqCst);
-
-    // Unblock any conflict sender
-    if let Some(tx) = state.conflict_sender.lock().await.take() {
-        let _ = tx.send(ConflictResolutionChoice {
-            action: "skip".to_string(),
-            apply_to_all: false,
-        });
-    }
+/// Cancels a running transfer and waits until it has wound up. Atomic copies write to a .dnpart-*
+/// temporary sibling, which the copier removes itself; a file at the target is never touched here.
+pub async fn stop_transfer(state: &AppState, transfer: &Transfer) {
+    log_engine(&format!("canceling transfer {}", transfer.id));
+    transfer.signal_cancel().await;
 
     // Wait up to 2000ms for the worker to exit its loop and write its DB records
     let start = std::time::Instant::now();
-    while state.is_busy() && start.elapsed() < std::time::Duration::from_millis(2000) {
+    while state.jobs().holds_disks(transfer.id) && start.elapsed() < std::time::Duration::from_millis(2000) {
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
     }
 
-    // Ensure status is marked canceled in transfer_state
-    {
-        let mut cur = state.transfer_state.lock().await;
-        cur.status = "canceled".to_string();
-        cur.active_conflict = None;
-        cur.stats.current_speed_bps = 0;
-        cur.stats.eta_seconds = 0;
-        for file in cur.files.iter_mut() {
-            if file.status == FileItemStatus::Copying
-                || file.status == FileItemStatus::Pending
-                || (file.status != FileItemStatus::Completed && file.bytes_transferred > 0)
-            {
-                file.status = FileItemStatus::Canceled;
-            }
-        }
-    }
-
-    // Clean up partial files
-    cleanup_partial_transfers(state).await;
-
-    // Finalize any in_progress session in DB as canceled
-    {
-        let mut db_guard = state.db.lock().await;
-        if let Some(ref mut db) = *db_guard {
-            let _ = db.finalize_active_sessions_as_canceled();
+    let mut now = transfer.state.lock().await;
+    now.status = "canceled".to_string();
+    now.active_conflict = None;
+    now.stats.current_speed_bps = 0;
+    now.stats.eta_seconds = 0;
+    for file in now.files.iter_mut() {
+        if file.status == FileItemStatus::Copying
+            || file.status == FileItemStatus::Pending
+            || (file.status != FileItemStatus::Completed && file.bytes_transferred > 0)
+        {
+            file.status = FileItemStatus::Canceled;
         }
     }
 }
 
-pub fn skip_current(state: &AppState) {
+pub fn skip_current(transfer: &Transfer) {
     log_engine("skipping the current file");
-    state.skip_flag.store(true, Ordering::SeqCst);
+    transfer.skip_flag.store(true, Ordering::SeqCst);
 }
 
-/// Skips these files of the running transfer, also one that is being copied.
-pub async fn skip_files(state: &AppState, ids: Vec<u64>) {
+/// Skips these files of a running transfer, also one that is being copied.
+pub async fn skip_files(transfer: &Transfer, ids: Vec<u64>) {
     log_engine(&format!("skipping files {:?}", ids));
-    {
-        let mut lock = state.skipped_ids.lock().unwrap_or_else(|e| e.into_inner());
-        for id in &ids {
-            lock.insert(*id);
-        }
-    }
-    {
-        let mut cur = state.transfer_state.lock().await;
-        for file in cur.files.iter_mut() {
-            if ids.contains(&file.id) {
-                if file.status == FileItemStatus::Copying || file.status == FileItemStatus::Verifying {
-                    state.skip_flag.store(true, Ordering::SeqCst);
-                } else if file.status == FileItemStatus::Pending {
-                    file.status = FileItemStatus::Skipped;
-                }
-            }
+    transfer.skipped_ids.lock().unwrap_or_else(|e| e.into_inner()).extend(&ids);
+    let mut now = transfer.state.lock().await;
+    for file in now.files.iter_mut().filter(|file| ids.contains(&file.id)) {
+        if file.status == FileItemStatus::Copying || file.status == FileItemStatus::Verifying {
+            transfer.skip_flag.store(true, Ordering::SeqCst);
+        } else if file.status == FileItemStatus::Pending {
+            file.status = FileItemStatus::Skipped;
         }
     }
 }
 
-/// Skips these files of the running transfer and takes them off its list.
-pub async fn remove_queued_files(state: &AppState, ids: Vec<u64>) {
+/// Skips these files of a running transfer and takes them off its list.
+pub async fn remove_queued_files(transfer: &Transfer, ids: Vec<u64>) {
     log_engine(&format!("removing files {:?}", ids));
-    {
-        let mut lock = state.skipped_ids.lock().unwrap_or_else(|e| e.into_inner());
-        for id in &ids {
-            lock.insert(*id);
-        }
+    transfer.skipped_ids.lock().unwrap_or_else(|e| e.into_inner()).extend(&ids);
+    let mut now = transfer.state.lock().await;
+    let current = |file: &FileItem| matches!(file.status, FileItemStatus::Copying | FileItemStatus::Verifying);
+    if now.files.iter().any(|file| ids.contains(&file.id) && current(file)) {
+        transfer.skip_flag.store(true, Ordering::SeqCst);
     }
-
-    let mut files_to_clean = Vec::new();
-    let dest_dir = {
-        let mut cur = state.transfer_state.lock().await;
-        for file in cur.files.iter_mut() {
-            if ids.contains(&file.id) && (file.status == FileItemStatus::Copying || file.status == FileItemStatus::Verifying) {
-                state.skip_flag.store(true, Ordering::SeqCst);
-                files_to_clean.push(file.clone());
-            }
-        }
-        cur.files.retain(|f| !ids.contains(&f.id) || f.status == FileItemStatus::Completed);
-        cur.stats.total_files = cur.files.len();
-        cur.stats.total_bytes = cur.files.iter().map(|f| f.size).sum();
-        cur.destination.as_ref().map(PathBuf::from)
-    };
-
-    if !files_to_clean.is_empty() {
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        cleanup_partial_files_slice(&files_to_clean, dest_dir.as_deref());
-    }
+    now.files.retain(|f| !ids.contains(&f.id) || f.status == FileItemStatus::Completed);
+    now.stats.total_files = now.files.len();
+    now.stats.total_bytes = now.files.iter().map(|f| f.size).sum();
 }
 
 /// Opens Explorer with the file selected, or in the folder.
@@ -864,6 +788,7 @@ fn carry_out(app: &AppHandle, state: &AppState, args: LaunchArgs) {
                 mode: args.mode,
                 conflict_policy: args.conflict_policy,
                 settings,
+                exclude_paths: Vec::new(),
             };
             jobs::add(app, state, job, args.popup_anchor);
         }
@@ -980,32 +905,23 @@ pub async fn shut_down(app: AppHandle, state: AppState) {
     }
 }
 
-/// Cancels a running transfer, lets it remove its temporary file and write its history, applies
-/// a staged update and exits. Jobs that arrived too late go to a new process. `closing` is set.
+/// Cancels the running transfers, lets them remove their temporary files and write their history,
+/// applies a staged update and exits. Jobs that arrived too late go to a new process. `closing` is set.
 pub async fn finish_closing(app: AppHandle, state: AppState) {
-    state.cancel_flag.store(true, Ordering::SeqCst);
-
-    // Unblock any conflict sender so waiting threads can proceed
-    let conflict = state.conflict_sender.lock().await.take();
-    if let Some(tx) = conflict {
-        let _ = tx.send(ConflictResolutionChoice {
-            action: "skip".to_string(),
-            apply_to_all: false,
-        });
+    let transfers = state.jobs().transfers();
+    for transfer in &transfers {
+        transfer.signal_cancel().await;
     }
 
     // Hide windows immediately for instant UI feedback
     screens::hide_all();
 
-    // If transfer worker is active, give it up to 1s to exit coordinator,
-    // clean partial file, and finalize SQLite history records
+    // Give active workers up to 1s to exit, clean their partial file and finalize SQLite records
     let start = std::time::Instant::now();
-    while state.is_worker_running.load(Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_millis(1000) {
+    let running = || transfers.iter().any(|transfer| transfer.is_worker_running.load(Ordering::SeqCst));
+    while running() && start.elapsed() < std::time::Duration::from_millis(1000) {
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
-
-    // Safety fallback: ensure any remaining partial files are deleted
-    cleanup_partial_transfers(&state).await;
 
     // A request the main thread began to handle just before `closing` was set reaches `jobs`
     // first; every later one stays in `received_args`.
@@ -1289,18 +1205,18 @@ pub fn unregister_shell_context_menu(lang: &str) -> String {
     texts::either(lang, "Sağ tık menüsünden kaldırıldı.", "Removed from the context menu.").to_string()
 }
 
-/// Runs a transfer the engine was reserved for (`jobs::claim`). `jobs::ended` follows by itself
-/// unless this fails.
+/// Runs a transfer that `jobs` has started. `jobs::ended` follows by itself unless this fails.
 fn spawn_transfer_worker(
     app: AppHandle,
     state: AppState,
+    transfer: Transfer,
     items: Vec<FileItem>,
     folders: FolderPlan,
     config: TransferConfig,
     on_finish: String,
     destination: Option<PathBuf>,
 ) -> Result<(), String> {
-    if state.is_worker_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if transfer.is_worker_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Err("Aktif bir aktarım zaten devam ediyor".to_string());
     }
 
@@ -1347,14 +1263,14 @@ fn spawn_transfer_worker(
 
     let db_for_worker = Arc::clone(&state.db);
 
-    state.skip_flag.store(false, Ordering::SeqCst);
-    state.skipped_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    transfer.skip_flag.store(false, Ordering::SeqCst);
+    transfer.skipped_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
-    let pause_flag = Arc::clone(&state.pause_flag);
-    let cancel_flag = Arc::clone(&state.cancel_flag);
-    let last_failed = Arc::clone(&state.last_failed_items);
-    let conflict_sender = Arc::clone(&state.conflict_sender);
-    let transfer_state_arc = Arc::clone(&state.transfer_state);
+    let pause_flag = Arc::clone(&transfer.pause_flag);
+    let cancel_flag = Arc::clone(&transfer.cancel_flag);
+    let last_failed = Arc::clone(&transfer.last_failed_items);
+    let conflict_sender = Arc::clone(&transfer.conflict_sender);
+    let transfer_state_arc = Arc::clone(&transfer.state);
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
 
@@ -1365,7 +1281,7 @@ fn spawn_transfer_worker(
         pause_flag,
         Arc::clone(&cancel_flag),
     );
-    coordinator.set_skip_controls(Arc::clone(&state.skip_flag), Some(Arc::clone(&state.skipped_ids)));
+    coordinator.set_skip_controls(Arc::clone(&transfer.skip_flag), Some(Arc::clone(&transfer.skipped_ids)));
     if let Some(dest) = destination {
         coordinator.set_destination_dir(dest);
     }
@@ -1380,12 +1296,13 @@ fn spawn_transfer_worker(
         _ => OnFinishAction::DoNothing,
     };
     let close_when_done = on_finish == "close_app";
-    let last_folders = Arc::clone(&state.last_folders);
+    let last_folders = Arc::clone(&transfer.last_folders);
 
     let app_coord = app.clone();
     let ts_worker = transfer_state_arc;
-    let worker_running_flag = Arc::clone(&state.is_worker_running);
+    let worker_running_flag = Arc::clone(&transfer.is_worker_running);
     let state_for_worker = state.clone();
+    let transfer_id = transfer.id;
     let cancel_for_worker = Arc::clone(&cancel_flag);
     let thread_spawn_res = std::thread::Builder::new()
         .name("deepnode-transfer-worker".to_string())
@@ -1529,9 +1446,9 @@ fn spawn_transfer_worker(
                     if current_worker_status == "completed" {
                         let has_errors = !failed_items.is_empty();
                         OnFinishExecutor::play_completion_sound(has_errors);
-                        let pending = state_for_worker.jobs().waiting();
-                        if pending > 0 {
-                            log_engine(&format!("On-finish action deferred: {} more job(s) pending", pending));
+                        // The last of all decides, also when two end at the same moment.
+                        if !state_for_worker.jobs().wrap_up(transfer_id) {
+                            log_engine("On-finish action deferred: other jobs are running or waiting");
                         } else if close_when_done {
                             if !has_errors {
                                 jobs::close_when_finished(&app_coord, &state_for_worker);
@@ -1558,10 +1475,10 @@ fn spawn_transfer_worker(
         });
 
     if let Err(e) = thread_spawn_res {
-        state.is_worker_running.store(false, Ordering::SeqCst);
+        transfer.is_worker_running.store(false, Ordering::SeqCst);
         return Err(e.to_string());
     }
-    tokio::spawn(follow_transfer(app, state, event_rx));
+    tokio::spawn(follow_transfer(app, state, transfer, event_rx));
     Ok(())
 }
 
@@ -1574,8 +1491,13 @@ fn file_of(files: &mut [FileItem], id: u64) -> Option<&mut FileItem> {
     }
 }
 
-/// Keeps `transfer_state`, which the windows look at, up to date until the transfer is over.
-async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::UnboundedReceiver<EngineEvent>) {
+/// Keeps the state the windows look at up to date until the transfer is over.
+async fn follow_transfer(
+    app: AppHandle,
+    state: AppState,
+    transfer: Transfer,
+    mut events: mpsc::UnboundedReceiver<EngineEvent>,
+) {
     fn replace(files: &mut [FileItem], item: &FileItem, status: FileItemStatus) {
         // The whole item: it carries the hashes and the error message.
         if let Some(file) = file_of(files, item.id) {
@@ -1584,7 +1506,7 @@ async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::Unbo
     }
 
     while let Some(event) = events.recv().await {
-        let mut cur = state.transfer_state.lock().await;
+        let mut cur = transfer.state.lock().await;
         match &event {
             EngineEvent::ConflictDetected(info) => {
                 log_engine(&format!("Event loop: ConflictDetected for {}", info.filename));
@@ -1634,7 +1556,7 @@ async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::Unbo
             EngineEvent::TransferCompleted(stats) => {
                 cur.active_conflict = None;
                 cur.phase = None;
-                if state.cancel_flag.load(Ordering::SeqCst) || cur.status == "canceled" {
+                if transfer.cancel_flag.load(Ordering::SeqCst) || cur.status == "canceled" {
                     cur.status = "canceled".to_string();
                     continue;
                 }
@@ -1658,10 +1580,10 @@ async fn follow_transfer(app: AppHandle, state: AppState, mut events: mpsc::Unbo
 
     // The channel closes when the coordinator is dropped, so every event of this transfer is out
     // by now. Once the worker has also released its flag the next job may start.
-    while state.is_worker_running.load(Ordering::SeqCst) {
+    while transfer.is_worker_running.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    jobs::ended(&app, &state).await;
+    jobs::ended(&app, &state, &transfer).await;
 }
 
 fn path_is_same_or_within(path: &Path, root: &Path) -> bool {
@@ -1765,24 +1687,15 @@ pub struct TransferRequest {
     pub exclude_paths: Vec<PathBuf>,
 }
 
-/// Starts the transfer the user has put together in the detailed window.
-pub async fn start_transfer(app: &AppHandle, state: &AppState, request: TransferRequest) -> Result<(), String> {
-    if !jobs::claim(state) {
-        return Err("Aktif bir aktarım zaten devam ediyor".to_string());
-    }
-    let started = begin_transfer(app, state, request).await;
-    if started.is_err() {
-        state.transfer_state.lock().await.status = "idle".to_string();
-        jobs::ended(app, state).await;
-    }
-    started
-}
-
-/// Scans the sources and starts copying. The engine has to be reserved (`jobs::claim`); when this
-/// fails, the caller has to report that and call `jobs::ended`.
-pub async fn begin_transfer(app: &AppHandle, state: &AppState, request: TransferRequest) -> Result<(), String> {
+/// Scans the sources and starts copying. When this fails, the caller has to report that and call
+/// `jobs::ended`.
+pub async fn begin_transfer(
+    app: &AppHandle,
+    state: &AppState,
+    transfer: &Transfer,
+    request: TransferRequest,
+) -> Result<(), String> {
     let TransferRequest { sources, destination, mode, settings, exclude_paths } = request;
-    state.transfer_state.lock().await.begin(&sources, &destination);
 
     let dest_buf = match validate_filesystem_path(&clean_path_str(&destination)) {
         Ok(buf) if buf.is_file() => match buf.parent() {
@@ -1900,18 +1813,19 @@ pub async fn begin_transfer(app: &AppHandle, state: &AppState, request: Transfer
         write_checksum_to_ads: false,
     };
 
-    if state.cancel_flag.load(Ordering::SeqCst) {
+    if transfer.cancel_flag.load(Ordering::SeqCst) {
         return Err("Aktarım iptal edildi".to_string()); // during the scan
     }
 
-    *state.last_config.lock().await = Some(config.clone());
-    show_as_running(state, &items, &dest_buf).await;
-    spawn_transfer_worker(app.clone(), state.clone(), items, folders, config, settings.on_finish, Some(dest_buf))
+    *transfer.last_config.lock().await = Some(config.clone());
+    show_as_running(transfer, &items, &dest_buf).await;
+    let (app, state) = (app.clone(), state.clone());
+    spawn_transfer_worker(app, state, transfer.clone(), items, folders, config, settings.on_finish, Some(dest_buf))
 }
 
-async fn show_as_running(state: &AppState, items: &[FileItem], destination: &Path) {
-    let mut cur = state.transfer_state.lock().await;
-    let paused = state.pause_flag.load(Ordering::SeqCst); // already during the scan
+async fn show_as_running(transfer: &Transfer, items: &[FileItem], destination: &Path) {
+    let mut cur = transfer.state.lock().await;
+    let paused = transfer.pause_flag.load(Ordering::SeqCst); // already during the scan
     cur.status = if paused { "paused" } else { "transferring" }.to_string();
     cur.files = items.to_vec();
     cur.destination = Some(destination.to_string_lossy().to_string());
@@ -1929,11 +1843,8 @@ async fn show_as_running(state: &AppState, items: &[FileItem], destination: &Pat
 }
 
 /// Runs the files again that failed last time.
-pub async fn retry_failed(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let mut retry_items = state.last_failed_items.lock().await.clone();
-    if retry_items.is_empty() {
-        return Err("Yeniden denenecek dosya yok".to_string());
-    }
+pub async fn begin_retry(app: &AppHandle, state: &AppState, transfer: &Transfer) -> Result<(), String> {
+    let mut retry_items = transfer.last_failed_items.lock().await.clone();
 
     // Reset status of all retry items to Pending and clear transient failure errors
     for item in retry_items.iter_mut() {
@@ -1942,32 +1853,27 @@ pub async fn retry_failed(app: &AppHandle, state: &AppState) -> Result<(), Strin
         item.error_message = None;
     }
 
-    if !jobs::claim(state) {
-        return Err("Aktif bir aktarım zaten devam ediyor".to_string());
-    }
-    state.transfer_state.lock().await.number += 1;
-    let config = state.last_config.lock().await.clone().unwrap_or_default();
-    let folders = state.last_folders.lock().await.clone();
-    let destination = state.transfer_state.lock().await.destination.clone().map(PathBuf::from);
+    let destination = {
+        let mut now = transfer.state.lock().await;
+        now.number += 1;
+        now.destination.clone().map(PathBuf::from)
+    };
+    let config = transfer.last_config.lock().await.clone().unwrap_or_default();
+    let folders = transfer.last_folders.lock().await.clone();
     let destination = destination
         .or_else(|| retry_items.first().and_then(|i| i.dst_path.parent().map(|p| p.to_path_buf())))
         .unwrap_or_default();
 
-    show_as_running(state, &retry_items, &destination).await;
+    show_as_running(transfer, &retry_items, &destination).await;
     let on_finish = "do_nothing".to_string();
-    let started =
-        spawn_transfer_worker(app.clone(), state.clone(), retry_items, folders, config, on_finish, Some(destination));
-    if started.is_err() {
-        state.transfer_state.lock().await.status = "idle".to_string();
-        jobs::ended(app, state).await;
-    }
-    started
+    let (app, state) = (app.clone(), state.clone());
+    spawn_transfer_worker(app, state, transfer.clone(), retry_items, folders, config, on_finish, Some(destination))
 }
 
-pub async fn answer_conflict(state: &AppState, action: String, apply_to_all: bool) {
+pub async fn answer_conflict(transfer: &Transfer, action: String, apply_to_all: bool) {
     log_engine(&format!("answer_conflict: action={}, apply_to_all={}", action, apply_to_all));
-    state.transfer_state.lock().await.active_conflict = None;
-    if let Some(tx) = state.conflict_sender.lock().await.take() {
+    transfer.state.lock().await.active_conflict = None;
+    if let Some(tx) = transfer.conflict_sender.lock().await.take() {
         let _ = tx.send(ConflictResolutionChoice { action, apply_to_all });
     }
 }
@@ -2458,11 +2364,11 @@ fn apply_pending_update_at_startup() {
 
 async fn run_silent_update_check_cycle(state: &AppState) {
     let mut wait_count = 0;
-    while state.is_worker_running.load(Ordering::SeqCst) && wait_count < 60 {
+    while state.is_busy() && wait_count < 60 {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         wait_count += 1;
     }
-    if state.is_worker_running.load(Ordering::SeqCst) {
+    if state.is_busy() {
         log_engine("Silent update check postponed: transfer is actively running");
         return;
     }

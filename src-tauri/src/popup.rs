@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::desk::last_part;
-use crate::log_engine;
+use crate::{jobs, log_engine};
 use crate::settings::{self, Choice, Settings};
 use crate::signals::{self, Signal, Takeover};
 use crate::texts::{self, either, error_text, font_for, Strings};
@@ -158,8 +158,9 @@ fn show(
             "Sıraya eklenir, şu anki aktarım bitince başlar",
             "Added to the queue, starts after the current transfer",
         );
+        let needed = jobs::disks_of(&request.sources, &request.destination);
         move || {
-            let text = if signals::is_raised(signals::TRANSFER_ACTIVE) { queued } else { direct.as_str() };
+            let text = if signals::has_to_wait(&needed) { queued } else { direct.as_str() };
             if let Some(popup) = popup.upgrade() {
                 popup.set_deepnode_subtitle_font(font_for(text, language, "Segoe UI").into());
                 popup.set_deepnode_subtitle(text.into());

@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use deepnode_db::{FileRecord, SessionRecord};
 use slint::{ModelRc, Timer, TimerMode};
 use tauri::async_runtime::spawn;
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION};
+use windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
 
 use crate::copy_window::{format_bytes, format_date};
 use crate::desk::last_part;
@@ -291,13 +291,6 @@ impl HistoryPage {
 
     /// Puts the files on the list again; the user starts the transfer there.
     fn run_again(&self, details: &Details, only_failed: bool) {
-        if details.window.get_active() {
-            let text = details.text(
-                "Aktif bir aktarım devam ederken yeni bir aktarım yüklenemez.",
-                "Cannot load transfer while another transfer is active.",
-            );
-            return details.message(text, MB_ICONINFORMATION);
-        }
         let (sources, destination) = {
             let records = self.records.borrow();
             let Some(session) = records.current() else { return };

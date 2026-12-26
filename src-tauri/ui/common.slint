@@ -92,6 +92,9 @@ export component Tip inherits Rectangle {
     in property <string> font;
     width: min(label.preferred-width, 440px) + 16px;
     height: label.preferred-height + 10px;
+    // The frame of the toolkit behind it goes by these; a long text would make it wider than the tip.
+    preferred-width: self.width;
+    preferred-height: self.height;
     border-radius: 6px;
     border-width: 1px;
     border-color: Look.edge;

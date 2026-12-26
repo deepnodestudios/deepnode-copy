@@ -56,6 +56,9 @@ export component TransferBox inherits Rectangle {
     /// A transfer runs, or has run with the files on the list.
     in property <bool> active;
     in property <bool> has-run;
+    /// It waits for a disk that another transfer uses.
+    in property <bool> waiting;
+    in property <string> waiting-note;
     in property <bool> paused;
     /// The files are still being looked up: there is no share yet that could be shown.
     in property <bool> calculating;
@@ -87,13 +90,15 @@ export component TransferBox inherits Rectangle {
     callback pause-or-resume;
     callback skip;
     callback cancel;
+    callback start-now;
+    callback leave-queue;
 
     private property <color> tone: root.state == BarState.normal ? Look.good : root.state == BarState.paused ? Look.hold : Look.bad;
     private property <length> small-curve: !root.active && root.has-run ? 280px : 0px;
     private property <color> filling: root.state == BarState.normal ? Look.good-fill : root.state == BarState.paused ? Look.hold-fill : Look.bad-fill;
 
     /// Lower while it only follows: without the target and what is below it.
-    height: root.active ? 172px : 190px;
+    height: root.active ? 172px : root.waiting ? 162px : 190px;
     border-radius: 14px;
     background: Look.panel;
     clip: true;
@@ -238,9 +243,42 @@ export component TransferBox inherits Rectangle {
         }
     }
 
+    // Waits for its turn
+    if root.waiting: Rectangle {
+        Text {
+            x: 20px;
+            y: 74px;
+            width: root.width - 40px;
+            text: root.waiting-note;
+            color: Look.soft;
+            font-size: 13px;
+            wrap: word-wrap;
+            horizontal-alignment: Dir.rtl ? right : left;
+        }
+        Line {
+            x: Dir.x(root.width - self.width - 16px, self.width, root.width);
+            y: root.height - 48px;
+            width: self.preferred-width;
+            height: 34px;
+            spacing: 8px;
+            StartButton {
+                height: 34px;
+                text: Say.t("Şimdi başlat", "Start now");
+                clicked => { root.start-now(); }
+            }
+            Button {
+                height: 34px;
+                text: Say.t("Sıradan çıkar", "Take out of the queue");
+                outline: Icons.x;
+                hover-text-color: Look.bad;
+                clicked => { root.leave-queue(); }
+            }
+        }
+    }
+
     // Prepares one
     target := Rectangle {
-        visible: !root.active;
+        visible: !root.active && !root.waiting;
         x: Dir.x(16px, self.width, root.width);
         y: 74px;
         width: root.width - 32px - starts.width - 12px;
@@ -261,7 +299,7 @@ export component TransferBox inherits Rectangle {
             field := TextField {
                 height: 28px;
                 horizontal-stretch: 1;
-                enabled: !root.active;
+                enabled: !root.active && !root.waiting;
                 text <=> root.destination;
                 label: Say.t("Hedef", "Target");
                 placeholder: Say.t("Hedef klasör, örneğin D:\\Yedekler", "Target folder, such as D:\\Backup");
@@ -273,21 +311,21 @@ export component TransferBox inherits Rectangle {
                 inset: 12px;
                 icon-size: 0px;
                 radius: 6px;
-                enabled: !root.active;
+                enabled: !root.active && !root.waiting;
                 text: Say.t("Gözat", "Browse");
                 clicked => { root.browse(); }
             }
         }
     }
     starts := Rectangle {
-        visible: !root.active;
+        visible: !root.active && !root.waiting;
         x: Dir.x(root.width - self.width - 16px, self.width, root.width);
         y: 74px;
         width: choices.preferred-width;
         height: 38px;
         choices := Line {
             spacing: 8px;
-            if root.can-retry && !root.active: StrongButton {
+            if root.can-retry && !root.active && !root.waiting: StrongButton {
                 height: 38px;
                 text: Say.t("Tekrar Dene", "Retry");
                 tip: Say.t("Hatalı ve atlanan dosyaları yeniden dene", "Retry failed and skipped files");
@@ -313,7 +351,7 @@ export component TransferBox inherits Rectangle {
     }
     // How the next one works
     Rectangle {
-        visible: !root.active;
+        visible: !root.active && !root.waiting;
         x: 16px;
         y: 124px;
         width: root.width - 32px;

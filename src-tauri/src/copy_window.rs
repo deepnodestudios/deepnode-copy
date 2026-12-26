@@ -1,6 +1,6 @@
 //! The small window that follows a transfer.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,11 +13,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, SetForegroundWindow, WindowFromPoint, GA_ROOTOWNER,
 };
 
-use crate::jobs::{self, QueueView};
+use crate::jobs::{self, Others, Phase};
 use crate::screens::{self, Screen};
 use crate::texts::{self, counted, day_format, either as in_language, font_for, Strings};
 use crate::ui::{ConflictTexts, CopyWindow, Labels, Stage, TransferTexts};
-use crate::{log_engine, popup, settings, signals, ui_thread, AppState, CurrentTransferState, FilePhase};
+use crate::{log_engine, popup, settings, signals, ui_thread, AppState, CurrentTransferState, FilePhase, Transfer};
 
 /// Logical size, as laid out in `ui/copy.slint`: following the transfer and asking about a file.
 const SIZE: (f64, f64) = (560.0, 150.0);
@@ -68,11 +68,14 @@ pub struct Follower {
     state: AppState,
     timer: slint::Timer,
     language: Cell<(&'static str, &'static Strings)>,
+    /// The one the window shows, of those that run side by side.
+    followed: RefCell<Transfer>,
+    focus_seen: Cell<u64>,
     /// What is left of `CLOSES_AFTER`, and when that was last updated.
     closes_in: Cell<Option<Duration>>,
     last_refresh: Cell<Instant>,
     /// The file the window asks about.
-    asking_about: Cell<Option<u64>>,
+    asking_about: Cell<Option<(u64, u64)>>,
     /// Where the pointer was when the window opened. The window opens around it after a click in
     /// the choice window, so only moving it shows that the user is busy here.
     resting_at: Cell<Option<(i32, i32)>>,
@@ -88,6 +91,8 @@ impl Follower {
             state,
             timer: slint::Timer::default(),
             language: Cell::new(texts::for_user(&settings::Settings::default())),
+            followed: RefCell::default(),
+            focus_seen: Cell::new(0),
             closes_in: Cell::new(None),
             last_refresh: Cell::new(Instant::now()),
             asking_about: Cell::new(None),
@@ -113,7 +118,9 @@ impl Follower {
 
         self.closes_in.set(None);
         self.resting_at.set(pointer());
-        self.refresh(&self.state.transfer_state.blocking_lock());
+        self.choose();
+        let followed = self.followed.borrow().clone();
+        self.refresh(&followed, &followed.state.blocking_lock());
 
         let size = if self.window.get_asking() { ASKING_SIZE } else { SIZE };
         if let Some(target) = popup::target_rect(at, size) {
@@ -155,21 +162,68 @@ impl Follower {
 
     fn tick(&self) {
         // Held for longer only while a finished transfer is written to the history.
-        if let Ok(transfer) = self.state.transfer_state.try_lock() {
-            self.refresh(&transfer);
+        self.choose();
+        let followed = self.followed.borrow().clone();
+        if let Ok(now) = followed.state.try_lock() {
+            self.refresh(&followed, &now);
         }
         if self.closes_in.get() == Some(Duration::ZERO) {
             jobs::close_if_idle(&self.app, &self.state);
         }
     }
 
-    fn refresh(&self, transfer: &CurrentTransferState) {
-        let (language, strings) = self.language.get();
-        let (queue, canceling) = {
+    /// Decides which transfer to show: one that asks something, else the present one for as long as
+    /// it runs, else another one that does.
+    fn choose(&self) {
+        let (focus, list) = {
             let jobs = self.state.jobs();
-            (jobs.view(), jobs.is_canceling())
+            (jobs.focus(), jobs.list())
         };
-        let paused = self.state.pause_flag.load(Ordering::Relaxed);
+        let mut present = self.followed.borrow().id;
+        if self.focus_seen.replace(focus.0) != focus.0 && list.iter().any(|l| l.transfer.id == focus.1 && l.phase == Phase::Running) {
+            present = focus.1;
+        }
+        let running: Vec<&Transfer> =
+            list.iter().filter(|line| matches!(line.phase, Phase::Running | Phase::Canceling)).map(|line| &line.transfer).collect();
+        let asks = |transfer: &&&Transfer| transfer.state.try_lock().is_ok_and(|now| now.active_conflict.is_some());
+        let known = |id: u64| running.iter().find(|transfer| transfer.id == id);
+        let next = match known(present) {
+            Some(transfer) if asks(&transfer) => Some(*transfer),
+            Some(transfer) => running.iter().find(asks).or(Some(transfer)).copied(),
+            None => running.iter().find(asks).or(running.first()).copied(),
+        };
+        // With nothing running the one that ended stays.
+        let over = || list.iter().find(|line| line.transfer.id == present).or(list.last()).map(|line| &line.transfer);
+        if let Some(next) = next.or_else(over).filter(|next| next.id != self.followed.borrow().id) {
+            self.closes_in.set(None);
+            self.followed.replace(next.clone());
+        }
+        let place = running.iter().position(|transfer| transfer.id == self.followed.borrow().id);
+        self.window.set_place(match place {
+            Some(place) if running.len() > 1 => format!("{} / {}", place + 1, running.len()).into(),
+            _ => Default::default(),
+        });
+    }
+
+    /// The next one of those that run.
+    fn turn(&self) {
+        let list = self.state.jobs().list();
+        let running: Vec<_> = list.into_iter().filter(|line| line.phase == Phase::Running).map(|line| line.transfer).collect();
+        let place = running.iter().position(|transfer| transfer.id == self.followed.borrow().id).map_or(0, |place| place + 1);
+        if let Some(next) = running.get(place).or(running.first()) {
+            self.followed.replace(next.clone());
+        }
+        self.tick();
+    }
+
+    fn refresh(&self, followed: &Transfer, transfer: &CurrentTransferState) {
+        let (language, strings) = self.language.get();
+        let (others, phase) = {
+            let jobs = self.state.jobs();
+            (jobs.others(Some(followed.id)), jobs.phase(followed.id))
+        };
+        let canceling = phase == Some(Phase::Canceling);
+        let paused = followed.pause_flag.load(Ordering::Relaxed);
         let stage = if canceling { Stage::Canceled } else { stage_of(transfer, paused) };
 
         let pointer = pointer();
@@ -182,7 +236,7 @@ impl Follower {
 
         // Failures and waiting jobs keep the window open: there is something left to see.
         let elapsed = self.last_refresh.replace(Instant::now()).elapsed();
-        let closes_in = (stage == Stage::Completed && queue.count == 0 && queue.failures == 0).then(|| {
+        let closes_in = (stage == Stage::Completed && phase == Some(Phase::Over) && others == Others::default()).then(|| {
             match self.closes_in.get() {
                 Some(left) if held => left,
                 Some(left) => left.saturating_sub(elapsed),
@@ -192,10 +246,10 @@ impl Follower {
         self.closes_in.set(closes_in);
 
         self.window.set_pinned(self.state.is_pinned());
-        self.window.set_transfer(transfer_texts(transfer, stage, &queue, closes_in, language, strings));
+        self.window.set_transfer(transfer_texts(transfer, stage, &others, closes_in, language, strings));
 
         let conflict = transfer.active_conflict.as_ref().filter(|_| !canceling);
-        let asking_about = conflict.map(|conflict| conflict.file_id);
+        let asking_about = conflict.map(|conflict| (followed.id, conflict.file_id));
         if asking_about == self.asking_about.replace(asking_about) {
             return;
         }
@@ -230,42 +284,39 @@ fn is_over(window: HWND, (x, y): (i32, i32)) -> bool {
 fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
     use tauri::async_runtime::{block_on, spawn};
 
-    window.on_pause_or_resume({
-        let state = state.clone();
-        move || block_on(crate::toggle_pause(&state))
-    });
-    window.on_skip({
-        let state = state.clone();
-        move || crate::skip_current(&state)
-    });
+    fn with_followed(action: impl FnOnce(Transfer)) {
+        ui_thread::with(|windows| {
+            let followed = windows.copy.followed.borrow().clone();
+            action(followed);
+        });
+    }
+
+    window.on_pause_or_resume(|| with_followed(|transfer| block_on(crate::toggle_pause(&transfer))));
+    window.on_skip(|| with_followed(|transfer| crate::skip_current(&transfer)));
+    window.on_turn(|| ui_thread::with(|windows| windows.copy.turn()));
     window.on_cancel({
         let (app, state) = (app.clone(), state.clone());
         move || {
             let (app, state) = (app.clone(), state.clone());
-            spawn(async move { jobs::cancel(&app, &state).await });
+            with_followed(|transfer| {
+                spawn(async move { jobs::cancel(&app, &state, transfer.id).await });
+            });
         }
     });
     window.on_retry({
         let (app, state) = (app.clone(), state.clone());
-        move || {
-            let (app, state) = (app.clone(), state.clone());
-            spawn(async move {
-                if let Err(reason) = crate::retry_failed(&app, &state).await {
-                    screens::show_failure(&state, reason);
-                }
-            });
-        }
+        move || with_followed(|transfer| jobs::retry(&app, &state, transfer.id))
     });
     window.on_answer({
-        let (window, state) = (window.as_weak(), state.clone());
+        let window = window.as_weak();
         move |action| {
             let to_all = window.upgrade().is_some_and(|window| window.get_apply_to_all());
-            block_on(crate::answer_conflict(&state, action.to_string(), to_all));
+            with_followed(|transfer| block_on(crate::answer_conflict(&transfer, action.to_string(), to_all)));
         }
     });
     window.on_clear_queue({
         let state = state.clone();
-        move || jobs::clear(&state)
+        move || jobs::clear_waiting(&state)
     });
     window.on_details({
         let (window, app, state) = (window.as_weak(), app.clone(), state.clone());
@@ -273,6 +324,8 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
             let Some(window) = window.upgrade() else { return };
             window.set_opening_details(true);
             let position = window.window().position();
+            // It goes on with the same transfer.
+            with_followed(|transfer| state.jobs().focus_on(transfer.id));
             screens::show_details(&app, &state, Some((position.x, position.y)));
         }
     });
@@ -338,6 +391,7 @@ pub fn labels(language: &str, strings: &Strings) -> Labels {
         details: t("Ayrıntılar", "Details"),
         opening: t("Açılıyor…", "Opening…"),
         minimize: t("Simge Durumuna Küçült", "Minimize"),
+        turn: t("Süren diğer aktarımı göster", "Show the other running transfer"),
         clear_queue: t("Sırayı temizlemek için tıkla", "Click to clear the queue"),
         held: t("Fare üstündeyken açık kalır", "Stays open under the pointer"),
         transferred: t("Aktarılan", "Transferred"),
@@ -378,7 +432,7 @@ pub fn phase_text(phase: FilePhase, language: &str) -> String {
 fn transfer_texts(
     transfer: &CurrentTransferState,
     stage: Stage,
-    queue: &QueueView,
+    others: &Others,
     closes_in: Option<Duration>,
     language: &str,
     strings: &Strings,
@@ -407,7 +461,7 @@ fn transfer_texts(
     let countdown = closes_in.filter(|left| !left.is_zero()).map(|left| {
         t("{n} sn sonra kapanır", "closes in {n} s").replace("{n}", &left.as_secs_f32().ceil().to_string())
     });
-    let queue_text = match (queue.count, queue.failures) {
+    let queue_text = match (others.waiting, others.failures) {
         (0, 0) => String::new(),
         (0, failures) => {
             counted(language, failures, "Önceki işlerde {n} hata", "{n} earlier error", "{n} earlier errors")
@@ -433,7 +487,7 @@ fn transfer_texts(
         result: result.into(),
         countdown: countdown.unwrap_or_default().into(),
         queue: queue_text.into(),
-        queue_waits: queue.count > 0,
+        queue_waits: others.waiting > 0,
     }
 }
 
@@ -517,8 +571,8 @@ mod tests {
             destination: Some(r"D:\Yedek".into()),
             ..Default::default()
         };
-        let queue = QueueView { count: queue.0, next: None, failures: queue.1 };
-        transfer_texts(&transfer, stage_of(&transfer, false), &queue, None, language, strings)
+        let others = Others { waiting: queue.0, running: 0, failures: queue.1 };
+        transfer_texts(&transfer, stage_of(&transfer, false), &others, None, language, strings)
     }
 
     #[test]

@@ -20,7 +20,6 @@ pub struct Strings {
     pub seconds: &'static str,
     pub minutes: &'static str,
     pub hours: &'static str,
-    pub retry_failed: &'static str,
     pub about: &'static str,
     pub version: &'static str,
     pub check_updates: &'static str,

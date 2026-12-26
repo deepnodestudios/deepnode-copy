@@ -62,6 +62,8 @@ export component CopyWindow inherits Window {
     in-out property <bool> apply-to-all;
     /// The pointer rests on the window, which keeps it open.
     in property <bool> held;
+    /// "1 / 2" while several transfers run: which one this is.
+    in property <string> place;
 
     callback pause-or-resume;
     callback skip;
@@ -69,6 +71,7 @@ export component CopyWindow inherits Window {
     callback retry;
     callback details;
     callback clear-queue;
+    callback turn;
     callback toggle-pin;
     callback minimize;
     callback close-app;
@@ -112,7 +115,7 @@ export component CopyWindow inherits Window {
             Label {
                 x: Dir.x(16px, self.width, 560px);
                 y: 13px;
-                width: 420px;
+                width: root.place == "" ? 420px : 350px;
                 text: root.transfer.name;
                 tip: root.transfer.name;
                 font-family: root.transfer.name-font;
@@ -242,6 +245,17 @@ export component CopyWindow inherits Window {
                 width: self.preferred-width;
                 height: 26px;
                 spacing: 2px;
+                if root.place != "": QuietButton {
+                    height: 26px;
+                    inset: 7px;
+                    text: root.place;
+                    tip: root.labels.turn;
+                    outline: Dir.rtl ? Icons.left : Icons.right;
+                    icon-size: 13px;
+                    color: Look.text.with-alpha(0.08);
+                    hover-color: Look.text.with-alpha(0.14);
+                    clicked => { root.turn(); }
+                }
                 WindowButton {
                     tip: root.labels.pin;
                     outline: "M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z";

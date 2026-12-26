@@ -4,6 +4,7 @@
 
 use std::sync::Mutex;
 
+use deepnode_core::io::Medium;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
@@ -11,7 +12,7 @@ use windows::Win32::System::Threading::{
     EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
-/// Raised while a transfer runs or jobs are queued: a paste answered now has to wait.
+/// Raised while a transfer runs or jobs wait: an update must not be installed now.
 pub const TRANSFER_ACTIVE: PCWSTR = w!("Local\\DeepNodeCopy_TransferActive");
 /// Raised while a choice window is open or Explorer copies for one.
 pub const POPUP_WORK: PCWSTR = w!("Local\\DeepNodeCopy_PopupWork");
@@ -26,6 +27,26 @@ impl Signal {
     pub fn raise(name: PCWSTR) -> Option<Self> {
         unsafe { CreateMutexW(None, false, name) }.ok().map(Self)
     }
+
+    /// Raised while a transfer uses this disk or server.
+    pub fn of_medium(medium: &Medium) -> Option<Self> {
+        Self::raise(PCWSTR(name_of(medium).as_ptr()))
+    }
+}
+
+fn name_of(medium: &Medium) -> HSTRING {
+    HSTRING::from(match medium {
+        Medium::Device(kind, number) => format!("Local\\DeepNodeCopy_Disk_{kind}_{number}"),
+        Medium::Server(name) => format!("Local\\DeepNodeCopy_Server_{name}"),
+        Medium::Unknown => "Local\\DeepNodeCopy_AnyDisk".to_string(),
+    })
+}
+
+/// Whether a job on these disks would have to wait for a transfer that runs now.
+pub fn has_to_wait(needed: &[Medium]) -> bool {
+    let raised = |medium: &Medium| is_raised(PCWSTR(name_of(medium).as_ptr()));
+    is_raised(TRANSFER_ACTIVE)
+        && (needed.contains(&Medium::Unknown) || raised(&Medium::Unknown) || needed.iter().any(raised))
 }
 
 impl Drop for Signal {
@@ -97,6 +118,17 @@ pub fn announce_takeover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_jobs_on_disks_in_use_have_to_wait() {
+        let (used, free) = (Medium::Device(901, 1), Medium::Server("deepnode-test".into()));
+        assert!(!has_to_wait(std::slice::from_ref(&used)));
+        let _active = Signal::raise(TRANSFER_ACTIVE).unwrap();
+        let _disk = Signal::of_medium(&used).unwrap();
+        assert!(has_to_wait(&[free.clone(), used]));
+        assert!(!has_to_wait(std::slice::from_ref(&free)));
+        assert!(has_to_wait(&[Medium::Unknown]), "it could be the one in use");
+    }
 
     #[test]
     fn signal_lasts_as_long_as_any_holder() {

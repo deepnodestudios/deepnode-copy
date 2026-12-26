@@ -1,6 +1,7 @@
 //! The detailed window: the list of files, speed, verification, settings and earlier transfers.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use deepnode_core::engine::item::{FileItem, FileItemStatus};
 use deepnode_core::hash::hasher::HashAlgorithm;
 use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use tauri::async_runtime::{block_on, spawn};
 use tauri::AppHandle;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -27,21 +28,22 @@ use crate::copy_window::{
 };
 use crate::desk::{last_part, target_of, Change, Desk, Row};
 use crate::history_page::HistoryPage;
+use crate::jobs::{self, Glance, Job, Listed, Mood, Overview, Phase, Refusal};
 use crate::rows::Rows;
 use crate::screens::{self, Screen};
 use crate::settings::{self, Settings, Theme, TransferSettings, HASH_METHODS};
 use crate::texts::{self, counted, either, error_text, font_for, listed, mono_font, Strings};
 use crate::ui::{
-    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, MenuCommand, Page, RowKind, RowState, Say,
+    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, JobRow, JobState, MenuCommand, Page, RowKind, RowState, Say,
     Stage,
     TransferFacts,
 };
 use crate::{
-    clipboard, dialog, jobs, log_engine, popup, signals, ui_thread, AppState, CurrentTransferState, TransferRequest,
+    clipboard, dialog, log_engine, popup, signals, ui_thread, AppState, CurrentTransferState, Transfer,
 };
 
 /// Logical size the window opens with.
-const SIZE: (f64, f64) = (980.0, 680.0);
+const SIZE: (f64, f64) = (1180.0, 700.0);
 const REFRESH: Duration = Duration::from_millis(100);
 /// The speed curve has a value for every so much of the way.
 const CURVE_STEP: f32 = 0.004;
@@ -97,6 +99,32 @@ struct RowContext {
     method: Cell<&'static str>,
 }
 
+/// The files, target and search of a transfer that is not shown at the moment.
+#[derive(Default)]
+struct Board {
+    desk: Desk,
+    destination: String,
+    search: u32,
+}
+
+/// The speed curves of all transfers.
+#[derive(Default)]
+struct Curves {
+    shown: Option<u64>,
+    of: HashMap<u64, Curve>,
+}
+
+impl Curves {
+    /// The curve on screen; an empty one when nothing has run yet.
+    fn shown(&self) -> Option<&Curve> {
+        self.shown.and_then(|id| self.of.get(&id))
+    }
+
+    fn peak(&self) -> f32 {
+        self.shown().map_or(0.0, |curve| curve.peak)
+    }
+}
+
 pub struct Details {
     pub window: DetailsWindow,
     pub app: AppHandle,
@@ -108,18 +136,25 @@ pub struct Details {
     desk: Rc<RefCell<Desk>>,
     rows: Rc<Rows<FileRow>>,
     context: Rc<RowContext>,
-    /// Counts the searches for files; only the last one counts.
+    /// The transfer whose files are on the desk; `None` while the user prepares a new one.
+    shown: Cell<Option<u64>>,
+    boards: RefCell<HashMap<Option<u64>, Board>>,
+    jobs: Rc<VecModel<JobRow>>,
+    glances: RefCell<HashMap<u64, Glance>>,
+    focus_seen: Cell<u64>,
+    /// The transfers that wait for an answer.
+    asking: RefCell<Vec<u64>>,
+    /// Counts the searches for files, and the one whose result belongs on the desk.
+    searches: Cell<u32>,
     search: Cell<u32>,
-    /// Sources were added while a transfer ran. Their files are looked up when it is over.
-    search_later: Cell<bool>,
     was_active: Cell<bool>,
     was_paused: Cell<bool>,
     /// Row of the open menu.
     menu_row: Cell<Option<Row>>,
     properties_of: RefCell<PathBuf>,
 
-    curve: Rc<RefCell<Curve>>,
-    asking_about: Cell<Option<u64>>,
+    curves: Rc<RefCell<Curves>>,
+    asking_about: Cell<Option<(u64, u64)>>,
     /// Dropped files come one by one.
     dropped: RefCell<Vec<String>>,
     /// Time and place of the last press on the title bar, to recognize a double click.
@@ -148,10 +183,16 @@ impl Details {
             }
         });
         window.set_files(ModelRc::from(rows.clone()));
-        let curve = Rc::new(RefCell::new(Curve::default()));
+        let jobs = Rc::new(VecModel::default());
+        window.set_jobs(ModelRc::from(jobs.clone()));
+        window.set_preparing(true);
+        let curves = Rc::new(RefCell::new(Curves::default()));
         window.on_speed_curve({
-            let curve = curve.clone();
-            move |width, height, closed, mirrored, _| curve.borrow().outline(width, height, closed, mirrored).into()
+            let curves = curves.clone();
+            move |width, height, closed, mirrored, _| {
+                let curves = curves.borrow();
+                curves.shown().map_or(String::new(), |curve| curve.outline(width, height, closed, mirrored)).into()
+            }
         });
         connect(&window);
         let details = Rc::new(Self {
@@ -166,13 +207,19 @@ impl Details {
             desk,
             rows,
             context,
+            shown: Cell::new(None),
+            boards: RefCell::default(),
+            jobs,
+            glances: RefCell::default(),
+            focus_seen: Cell::new(0),
+            asking: RefCell::default(),
+            searches: Cell::new(0),
             search: Cell::new(0),
-            search_later: Cell::new(false),
             was_active: Cell::new(false),
             was_paused: Cell::new(false),
             menu_row: Cell::new(None),
             properties_of: RefCell::default(),
-            curve,
+            curves,
             asking_about: Cell::new(None),
             dropped: RefCell::default(),
             last_press: Cell::new(None),
@@ -276,30 +323,161 @@ impl Details {
     // ---- What the transfer does ----
 
     fn refresh(&self) {
-        // Held for longer only while a finished transfer is written to the history.
-        let Ok(transfer) = self.state.transfer_state.try_lock() else { return };
+        let (focus, mut list) = {
+            let jobs = self.state.jobs();
+            (jobs.focus(), jobs.list())
+        };
+        let language = self.code();
+        self.look_at(&list);
+        let is_listed = |id: u64| list.iter().any(|line| line.transfer.id == id);
+        if self.focus_seen.replace(focus.0) != focus.0 && is_listed(focus.1) {
+            self.turn_to(Some(focus.1), &list);
+        }
+        if self.shown.get().is_some_and(|id| !is_listed(id)) {
+            self.turn_to(None, &list);
+        }
+        // A new question must not stay unseen behind another transfer. After that the user may turn
+        // away from it.
+        let asks = |id: &u64| self.glances.borrow().get(id).is_some_and(|glance| glance.asking);
+        let running = list.iter().filter(|line| line.phase == Phase::Running).map(|line| line.transfer.id);
+        let asking: Vec<u64> = running.filter(asks).collect();
+        let before = self.asking.replace(asking.clone());
+        let new = asking.iter().copied().find(|id| !before.contains(id));
+        if new.is_some() && !self.shown.get().is_some_and(|id| asking.contains(&id)) {
+            self.turn_to(new, &list);
+        }
+        self.boards.borrow_mut().retain(|id, _| id.is_none_or(is_listed));
+        self.curves.borrow_mut().of.retain(|id, _| is_listed(*id));
+        self.glances.borrow_mut().retain(|id, _| is_listed(*id));
+        self.show_jobs(&list, language);
+
+        let shown = self.shown.get().and_then(|id| list.iter().position(|line| line.transfer.id == id));
+        match shown.map(|at| list.swap_remove(at)) {
+            Some(line) => self.show_transfer(&line),
+            None => self.show_transfer(&Listed::nothing()),
+        }
+    }
+
+    /// Notes how far every transfer is, whether its files are shown or not.
+    fn look_at(&self, list: &[Listed]) {
+        let (mut glances, mut curves) = (self.glances.borrow_mut(), self.curves.borrow_mut());
+        for line in list {
+            let id = line.transfer.id;
+            // Held for longer only while a finished transfer is written to the history.
+            let Ok(now) = line.transfer.state.try_lock() else { continue };
+            glances.insert(id, Glance::of(&now));
+            let curve = curves.of.entry(id).or_default();
+            if curve.run != now.number {
+                *curve = Curve { run: now.number, ..Default::default() };
+            }
+            if line.phase == Phase::Running && now.status == "transferring" {
+                let speed = if now.phase.is_some() { 0 } else { now.stats.current_speed_bps };
+                curve.add(share_of(&now.stats), speed as f32);
+            }
+        }
+    }
+
+    /// The list on the left, and the tab, which stands for all of them.
+    fn show_jobs(&self, list: &[Listed], language: &str) {
+        let glances = self.glances.borrow();
+        let nothing = Glance::default();
+        let glance = |line: &Listed| glances.get(&line.transfer.id).unwrap_or(&nothing);
+        for (at, line) in list.iter().enumerate() {
+            let row = JobRow { shown: self.shown.get() == Some(line.transfer.id), ..job_row(line, glance(line), language) };
+            match self.jobs.row_data(at) {
+                Some(present) if present == row => {}
+                Some(_) => self.jobs.set_row_data(at, row),
+                None => self.jobs.push(row),
+            }
+        }
+        while self.jobs.row_count() > list.len() {
+            self.jobs.remove(self.jobs.row_count() - 1);
+        }
+        let any = |phase| list.iter().any(|line| line.phase == phase);
+        let all = Overview::of(list.iter().map(|line| (line.phase, line.recent, glance(line))));
+        self.window.set_any_jobs(!list.is_empty());
+        self.window.set_any_waiting(any(Phase::Waiting));
+        self.window.set_any_finished(any(Phase::Over));
+        self.window.set_preparing(self.shown.get().is_none());
+        self.window.set_any_active(any(Phase::Running));
+        self.window.set_all_held(matches!(all.mood, Mood::Paused | Mood::Asking));
+        self.window.set_overall(all.share);
+        self.window.set_overall_percent(format_percent(all.share * 100.0, language).into());
+    }
+
+    /// Puts the files of another transfer on the desk, or those for a new one.
+    fn turn_to(&self, next: Option<u64>, list: &[Listed]) {
+        if next == self.shown.get() {
+            return;
+        }
+        let present = Board {
+            desk: self.desk.take(),
+            destination: self.window.get_destination().into(),
+            search: self.search.get(),
+        };
+        let before = self.shown.replace(next);
+        self.boards.borrow_mut().insert(before, present);
+        let known = self.boards.borrow_mut().remove(&next);
+        let look_up = known.is_none();
+        let board = known.unwrap_or_else(|| {
+            // One that waits does not know its files yet.
+            let waiting = list.iter().find(|line| Some(line.transfer.id) == next && line.phase == Phase::Waiting);
+            let mut board = Board::default();
+            if let Some(line) = waiting {
+                board.desk.set_sources(line.job.sources.clone());
+                board.destination = line.job.destination.clone();
+            }
+            board
+        });
+        let look_up = look_up && !board.desk.sources.is_empty();
+        self.window.set_destination(board.destination.into());
+        self.search.set(board.search);
+        self.desk.replace(board.desk);
+        self.curves.borrow_mut().shown = next;
+        self.asking_about.set(None);
+        self.window.set_asking(false);
+        self.window.set_dialog(Dialog::None);
+        self.window.set_speed_version(self.window.get_speed_version() + 1);
+        self.rows.reset(self.desk.borrow().rows().len());
+        if look_up {
+            self.search_files();
+        }
+    }
+
+    /// The same as the answer to a click.
+    fn turn_and_refresh(&self, next: Option<u64>) {
+        let list = self.state.jobs().list();
+        self.turn_to(next, &list);
+        self.refresh();
+    }
+
+    fn show_transfer(&self, line: &Listed) {
+        let (shown, job_phase) = (&line.transfer, line.phase);
+        let Ok(transfer) = shown.state.try_lock() else { return };
         let (language, strings) = self.language.get();
         let t = |turkish, english| either(language, turkish, english);
-        let (queue, canceling) = {
-            let jobs = self.state.jobs();
-            (jobs.view(), jobs.is_canceling())
+        let waiting = job_phase == Phase::Waiting && shown.id != 0;
+        let canceling = job_phase == Phase::Canceling;
+        let paused = shown.pause_flag.load(Ordering::Relaxed);
+        let stage = match job_phase {
+            Phase::Waiting => Stage::Idle,
+            Phase::Canceling => Stage::Canceled,
+            _ => stage_of(&transfer, paused),
         };
-        let paused = self.state.pause_flag.load(Ordering::Relaxed);
-        let stage = if canceling { Stage::Canceled } else { stage_of(&transfer, paused) };
         let active = matches!(stage, Stage::Running | Stage::Paused);
 
-        let change = self.desk.borrow_mut().follow(&transfer);
+        // Before its first run there is only the list the user has put together.
+        let change = if job_phase == Phase::Waiting { None } else { self.desk.borrow_mut().follow(&transfer) };
         if change == Some(Change::Transfer) {
-            self.search.set(self.search.get() + 1); // a search that still runs is for another list
-            self.curve.replace(Curve::default());
+            self.search.set(0); // a search that still runs is for another list
             self.window.set_destination(transfer.destination.clone().unwrap_or_default().into());
         }
-        let follows = self.desk.borrow().follows_transfer();
+        let follows = job_phase != Phase::Waiting && self.desk.borrow().follows_transfer();
         let phase = transfer.phase.filter(|_| stage == Stage::Running);
         let speed = if follows && stage == Stage::Running { transfer.stats.current_speed_bps } else { 0 };
         let doing = phase.map_or_else(|| format_speed(speed), |phase| phase_text(phase, language));
         self.context.doing.replace(if stage == Stage::Paused { t("duraklatıldı", "paused").into() } else { doing.clone() });
-        if let Ok(config) = self.state.last_config.try_lock() {
+        if let Ok(config) = shown.last_config.try_lock() {
             self.context.method.set(config.as_ref().map_or("", |config| method_name(config.hash_algorithm)));
         }
         match change {
@@ -310,17 +488,21 @@ impl Details {
         }
         let desk = self.desk.borrow();
         let stats = if follows { transfer.stats.clone() } else { totals(desk.files()) };
-        let share = stats.overall_percentage.clamp(0.0, 100.0) / 100.0;
-        if follows && stage == Stage::Running && transfer.status == "transferring" {
-            self.curve.borrow_mut().add(share, speed as f32);
-            self.window.set_speed_version(self.window.get_speed_version() + 1);
-        }
+        let share = share_of(&stats);
         let has_run = follows && matches!(stage, Stage::Completed | Stage::Failed | Stage::Canceled);
-        if (has_run || (follows && stage == Stage::Paused)) && self.curve.borrow_mut().finish(share) {
+        if has_run || (follows && stage == Stage::Paused) {
+            if let Some(curve) = self.curves.borrow_mut().of.get_mut(&shown.id) {
+                curve.finish(share);
+            }
+        }
+        if follows && (active || self.was_active.replace(active) != active) {
+            self.was_active.set(active);
             self.window.set_speed_version(self.window.get_speed_version() + 1);
         }
         let asking = transfer.active_conflict.is_some() && !canceling;
-        let headline = if active || has_run {
+        let headline = if waiting {
+            t("Sırada bekliyor", "Waiting in the queue").to_string()
+        } else if active || has_run {
             transfer_headline(&transfer, stage, asking, language)
         } else {
             list_headline(&desk, stats.total_bytes, language)
@@ -332,7 +514,7 @@ impl Details {
                 let (done, all) = (format_bytes(stats.transferred_bytes), format_bytes(stats.total_bytes));
                 let average = format!("{} {}", t("ortalama", "average"), format_speed(stats.average_speed_bps));
                 // Unknown when the window was opened only afterwards.
-                let peak = match self.curve.borrow().peak {
+                let peak = match self.curves.borrow().peak() {
                     peak if peak > 0.0 => format!(", {} {}", t("en yüksek", "peak"), format_speed(peak as u64)),
                     _ => String::new(),
                 };
@@ -344,11 +526,11 @@ impl Details {
                     count => format!(" (+{count})"),
                 };
                 // Before the start the target is in its own box.
-                let target = if active { format!(" → {destination}") } else { String::new() };
+                let target = if active || waiting { format!(" → {destination}") } else { String::new() };
                 format!("{first}{more}{target}")
             }
         };
-        let direct_io = match self.state.last_config.try_lock() {
+        let direct_io = match shown.last_config.try_lock() {
             Ok(config) if active => config.as_ref().is_some_and(|config| config.direct_io),
             _ => self.transfer_settings().direct_io,
         };
@@ -362,7 +544,7 @@ impl Details {
             speed: doing.into(),
             average: format_speed(stats.average_speed_bps).into(),
             // Unknown at first when the window opens during a transfer.
-            peak: match self.curve.borrow().peak {
+            peak: match self.curves.borrow().peak() {
                 peak if peak > 0.0 => format_speed(peak as u64).into(),
                 _ => "-".into(),
             },
@@ -390,48 +572,22 @@ impl Details {
             .into(),
         );
         self.window.set_active(active);
+        self.window.set_waiting(waiting);
+        self.window.set_waiting_note(if waiting { waiting_note(line.waits_for.as_deref(), language) } else { String::new() }.into());
         self.window.set_paused(stage == Stage::Paused);
-        self.window.set_can_start(!active && !desk.sources.is_empty());
-        self.window.set_can_retry(!active && desk.can_retry());
+        self.window.set_can_start(!active && !waiting && !desk.sources.is_empty());
+        self.window.set_can_retry(job_phase == Phase::Over && desk.can_retry());
         self.window.set_any_selected(desk.selected_count() > 0);
         self.window.set_all_selected(desk.all_selected());
         drop(desk);
 
-        let waiting = match (queue.count, &queue.next) {
-            (0, _) => String::new(),
-            (count, next) => counted(
-                language,
-                count,
-                "Sırada {n} iş var. Sonraki: {next}",
-                "{n} job is waiting. Next: {next}",
-                "{n} jobs are waiting. Next: {next}",
-            )
-            .replace("{next}", next.as_deref().unwrap_or_default()),
-        };
-        let failures = match queue.failures {
-            0 => String::new(),
-            count => counted(
-                language,
-                count,
-                "Önceki işlerde {n} hata var, Geçmiş'e bak",
-                "{n} error in earlier jobs, see History",
-                "{n} errors in earlier jobs, see History",
-            ),
-        };
-        self.window.set_waiting(waiting.into());
-        self.window.set_earlier_failures(failures.into());
         self.window.set_pinned(self.state.is_pinned());
-        self.ask_about_conflict(&transfer, canceling, language);
-        drop(transfer);
-
-        if self.was_active.replace(active) && !active && self.search_later.take() && !self.desk.borrow().can_retry() {
-            self.search_files();
-        }
+        self.ask_about_conflict(shown.id, &transfer, canceling, language);
     }
 
-    fn ask_about_conflict(&self, transfer: &CurrentTransferState, canceling: bool, language: &str) {
+    fn ask_about_conflict(&self, id: u64, transfer: &CurrentTransferState, canceling: bool, language: &str) {
         let conflict = transfer.active_conflict.as_ref().filter(|_| !canceling);
-        let asking_about = conflict.map(|conflict| conflict.file_id);
+        let asking_about = conflict.map(|conflict| (id, conflict.file_id));
         if asking_about == self.asking_about.replace(asking_about) {
             return;
         }
@@ -446,8 +602,23 @@ impl Details {
 
     // ---- The list ----
 
+    /// The files on the desk are being copied.
     fn is_active(&self) -> bool {
-        self.window.get_active() || self.state.is_busy()
+        self.shown.get().is_some_and(|id| self.state.jobs().holds_disks(id))
+    }
+
+    /// The transfer whose files are on the desk.
+    fn transfer(&self) -> Option<Transfer> {
+        self.shown.get().and_then(|id| self.state.jobs().transfer(id))
+    }
+
+    /// Goes to the list for a new transfer, which takes over the target of the present one.
+    fn prepare(&self) {
+        let destination = self.window.get_destination();
+        self.turn_and_refresh(None);
+        if self.window.get_destination().is_empty() {
+            self.window.set_destination(destination);
+        }
     }
 
     /// Redraws after something was selected.
@@ -465,12 +636,14 @@ impl Details {
         if paths.is_empty() {
             return;
         }
+        self.prepare(); // what runs, waits or is over stays as it is
         self.desk.borrow_mut().add_sources(paths);
         self.search_files();
     }
 
     /// Lists these sources instead of the present ones.
     pub fn put_on_list(&self, sources: Vec<String>, destination: &str) {
+        self.prepare();
         self.desk.borrow_mut().set_sources(sources);
         if !destination.is_empty() {
             self.window.set_destination(destination.into());
@@ -483,68 +656,68 @@ impl Details {
     pub fn take_staged(&self) {
         let Some(staged) = self.state.take_staged() else { return };
         self.open_page(Page::Queue);
-        let destination = staged.destination.unwrap_or_default();
-        if self.is_active() {
-            // The list belongs to the transfer; what was added appears when that is over.
-            self.desk.borrow_mut().add_sources(staged.sources);
-            self.search_later.set(true);
-        } else {
-            self.put_on_list(staged.sources, &destination);
-        }
+        self.put_on_list(staged.sources, &staged.destination.unwrap_or_default());
     }
 
     /// Looks up the files of the sources, which may take a while.
     fn search_files(&self) {
-        if self.is_active() {
-            self.search_later.set(true);
-            return;
-        }
-        let search = self.search.get() + 1;
+        let search = self.searches.get() + 1;
+        self.searches.set(search);
         self.search.set(search);
         let sources = self.desk.borrow().sources.clone();
         std::thread::spawn(move || {
             let found = crate::find_files(&sources);
-            post(move |details| {
-                if search != details.search.get() || details.is_active() {
-                    return;
-                }
-                match found {
-                    Ok(files) => {
-                        details.desk.borrow_mut().set_preview(files);
-                        details.list_changed();
-                    }
-                    Err(e) => log_engine(&format!("the files could not be looked up: {e}")),
-                }
+            post(move |details| match found {
+                Ok(files) => details.show_found(search, files),
+                Err(e) => log_engine(&format!("the files could not be looked up: {e}")),
             });
         });
     }
 
-    fn remove_selected(&self) {
-        if !self.is_active() {
-            self.search.set(self.search.get() + 1);
-            self.desk.borrow_mut().remove_selected();
-            if self.desk.borrow().files().is_empty() && !self.desk.borrow().sources.is_empty() {
-                self.search_files();
+    /// Meanwhile the user may have turned to another transfer.
+    fn show_found(&self, search: u32, files: Vec<FileItem>) {
+        if search == self.search.get() {
+            if !self.is_active() {
+                self.desk.borrow_mut().set_preview(files);
+                self.list_changed();
             }
-            return self.list_changed();
+        } else if let Some(board) = self.boards.borrow_mut().values_mut().find(|board| board.search == search) {
+            board.desk.set_preview(files);
         }
-        let (state, ids) = (self.state.clone(), self.desk.borrow().selected_ids());
-        spawn(async move { crate::remove_queued_files(&state, ids).await });
+    }
+
+    fn remove_selected(&self) {
+        if let Some(transfer) = self.transfer().filter(|_| self.is_active()) {
+            let ids = self.desk.borrow().selected_ids();
+            spawn(async move { crate::remove_queued_files(&transfer, ids).await });
+            return;
+        }
+        let waiting = self.shown.get().filter(|_| self.window.get_waiting());
+        if waiting.is_some_and(|id| self.state.jobs().list().iter().any(|line| line.transfer.id == id && line.again)) {
+            return; // only what failed is copied again
+        }
+        self.search.set(0);
+        self.desk.borrow_mut().remove_selected();
+        if let Some(id) = waiting {
+            let desk = self.desk.borrow();
+            self.state.jobs().change_waiting(id, desk.sources.clone(), desk.excluded().to_vec());
+        }
+        if self.desk.borrow().files().is_empty() && !self.desk.borrow().sources.is_empty() {
+            self.search_files();
+        }
+        self.list_changed();
     }
 
     fn clear_list(&self) {
         if self.is_active() {
             return;
         }
-        self.search.set(self.search.get() + 1);
-        self.search_later.set(false);
-        self.desk.borrow_mut().clear();
-        self.curve.replace(Curve::default());
-        self.window.set_speed_version(self.window.get_speed_version() + 1);
-        // Nothing of the last transfer is left to show, also not on the taskbar.
-        if let Ok(mut transfer) = self.state.transfer_state.try_lock() {
-            transfer.status = "idle".to_string();
+        if let Some(id) = self.shown.get() {
+            jobs::remove(&self.state, id);
+            return self.turn_and_refresh(None);
         }
+        self.search.set(0);
+        self.desk.borrow_mut().clear();
         self.list_changed();
     }
 
@@ -556,7 +729,7 @@ impl Details {
         });
         self.menu_row.set(row);
         self.window.set_menu_on_row(row.is_some());
-        self.window.set_menu_can_retry(!self.is_active() && self.desk.borrow().can_retry());
+        self.window.set_menu_can_retry(self.window.get_can_retry());
         self.window.set_menu_at(at);
         self.window.set_dialog(Dialog::Menu);
         self.selection_changed();
@@ -582,15 +755,12 @@ impl Details {
     }
 
     fn skip(&self) {
-        if !self.is_active() {
-            return;
-        }
+        let Some(transfer) = self.transfer().filter(|_| self.is_active()) else { return };
         let ids = self.desk.borrow().selected_ids();
         if ids.is_empty() {
-            crate::skip_current(&self.state);
+            crate::skip_current(&transfer);
         } else {
-            let state = self.state.clone();
-            spawn(async move { crate::skip_files(&state, ids).await });
+            spawn(async move { crate::skip_files(&transfer, ids).await });
         }
     }
 
@@ -740,7 +910,8 @@ impl Details {
         if paths.is_empty() {
             return;
         }
-        if self.window.get_page() == Page::Queue && self.pointer_is_on_target() {
+        let has_target = self.window.get_page() == Page::Queue && !self.window.get_active() && !self.window.get_waiting();
+        if has_target && self.pointer_is_on_target() {
             self.window.set_destination(crate::destination_folder(&paths[0]).into());
             return self.refresh();
         }
@@ -765,7 +936,7 @@ impl Details {
     // ---- Transfers ----
 
     fn begin(&self, mode: String) {
-        if self.is_active() {
+        if self.is_active() || self.window.get_waiting() || self.state.jobs().is_reserved() {
             return;
         }
         if self.desk.borrow().sources.is_empty() {
@@ -776,34 +947,54 @@ impl Details {
             return self.pick_destination(move |details| details.begin(mode));
         }
         self.window.set_destination(destination.as_str().into());
-        let request = {
+        let job = {
             let desk = self.desk.borrow();
-            TransferRequest {
+            Job {
                 sources: desk.sources.clone(),
-                destination,
+                destination: destination.clone(),
                 mode,
-                settings: self.transfer_settings(),
+                conflict_policy: None,
+                settings: Some(self.transfer_settings()),
                 exclude_paths: desk.excluded().to_vec(),
             }
         };
-        let (app, state, failed) = (self.app.clone(), self.state.clone(), self.strings().status_failed);
-        spawn(async move {
-            if let Err(reason) = crate::start_transfer(&app, &state, request).await {
-                show_error(format!("{failed}: {reason}"));
-            }
-        });
+        let Some(id) = jobs::add(&self.app, &self.state, job, None) else { return };
+        // The list goes along with the transfer, and the next one starts with an empty one.
+        let mut desk = self.desk.take();
+        desk.hand_over();
+        self.search.set(0);
+        self.boards.borrow_mut().insert(Some(id), Board { desk, destination, search: 0 });
+        self.turn_and_refresh(Some(id));
     }
 
     fn retry(&self) {
-        if self.is_active() {
-            return;
+        if let Some(id) = self.shown.get() {
+            jobs::retry(&self.app, &self.state, id);
+            self.refresh();
         }
-        let (app, state, failed) = (self.app.clone(), self.state.clone(), self.strings().retry_failed);
-        spawn(async move {
-            if let Err(reason) = crate::retry_failed(&app, &state).await {
-                show_error(format!("{failed}: {reason}"));
-            }
-        });
+    }
+
+    fn start_now(&self, id: u64) {
+        if jobs::start_now(&self.app, &self.state, id) == Err(Refusal::SameFiles) {
+            let text = self.text(
+                "Bu iş, süren bir aktarımın kullandığı dosyalara ihtiyaç duyuyor. O aktarım bitince kendiliğinden başlar.",
+                "This job needs files that a running transfer is using. It starts by itself when that one is done.",
+            );
+            return self.message(text, MB_ICONINFORMATION);
+        }
+        self.refresh();
+    }
+
+    /// The button of a row in the list of transfers.
+    fn act_on(&self, id: u64) {
+        let Some(line) = self.state.jobs().list().into_iter().find(|line| line.transfer.id == id) else { return };
+        match line.phase {
+            Phase::Waiting => return self.start_now(id),
+            Phase::Running => block_on(crate::toggle_pause(&line.transfer)),
+            Phase::Canceling => {}
+            Phase::Over => jobs::remove(&self.state, id),
+        }
+        self.refresh();
     }
 
     // ---- Pages and settings ----
@@ -988,25 +1179,53 @@ fn connect(window: &DetailsWindow) {
         slint::CloseRequestResponse::KeepWindowShown
     });
     window.on_page_opened(|page| with(|d| d.page_opened(page)));
-    window.on_clear_waiting(|| with(|d| jobs::clear(&d.state)));
+    window.on_prepare(|| with(Details::prepare));
+    window.on_job_chosen(|id| with(|d| d.turn_and_refresh(Some(id as u64))));
+    window.on_job_acted(|id| with(|d| d.act_on(id as u64)));
+    window.on_clear_waiting(|| {
+        with(|d| {
+            jobs::clear_waiting(&d.state);
+            d.refresh();
+        })
+    });
+    window.on_clear_finished(|| {
+        with(|d| {
+            d.state.jobs().clear_finished();
+            d.refresh();
+        })
+    });
+    window.on_start_now(|| with(|d| d.shown.get().into_iter().for_each(|id| d.start_now(id))));
+    window.on_leave_queue(|| {
+        with(|d| {
+            d.shown.get().into_iter().for_each(|id| jobs::remove(&d.state, id));
+            d.refresh();
+        })
+    });
 
     window.on_destination_edited(|_| with(Details::refresh));
     window.on_browse(|| with(|d| d.pick_destination(|_| ())));
     window.on_begin(|mode| with(|d| d.begin(mode.to_string())));
     window.on_pause_or_resume(|| {
         with(|d| {
-            block_on(crate::toggle_pause(&d.state));
+            if let Some(transfer) = d.transfer() {
+                block_on(crate::toggle_pause(&transfer));
+            }
             d.refresh();
         })
     });
     window.on_cancel(|| {
         with(|d| {
+            let Some(id) = d.shown.get() else { return };
             let (app, state) = (d.app.clone(), d.state.clone());
-            spawn(async move { jobs::cancel(&app, &state).await });
+            spawn(async move { jobs::cancel(&app, &state, id).await });
         })
     });
     window.on_answer(|action| {
-        with(|d| block_on(crate::answer_conflict(&d.state, action.to_string(), d.window.get_apply_to_all())))
+        with(|d| {
+            if let Some(transfer) = d.transfer() {
+                block_on(crate::answer_conflict(&transfer, action.to_string(), d.window.get_apply_to_all()));
+            }
+        })
     });
 
     window.on_row_pressed(|row, ctrl, shift| {
@@ -1124,6 +1343,65 @@ fn list_headline(desk: &Desk, size: u64, language: &str) -> String {
             let ready = counted(language, files, "{n} dosya hazır", "{n} file ready", "{n} files ready");
             listed(language, &[ready, format_bytes(size)])
         }
+    }
+}
+
+fn share_of(stats: &deepnode_core::engine::stats::TransferStats) -> f32 {
+    stats.overall_percentage.clamp(0.0, 100.0) / 100.0
+}
+
+/// Why a job has not started, and what the user can do about it.
+fn waiting_note(disk: Option<&str>, language: &str) -> String {
+    match disk {
+        Some(disk) => either(
+            language,
+            "{next} şu anda başka bir aktarımda kullanılıyor. O bitince bu iş kendiliğinden başlar. Beklemeden de başlatabilirsin, ama aynı diski paylaştıkları için ikisi de yavaşlar.",
+            "{next} is in use by another transfer. This job starts by itself when that one is done. You can also start it right away, but both will be slower because they share the disk.",
+        )
+        .replace("{next}", disk),
+        None => either(language, "Başlamak üzere", "About to start").to_string(),
+    }
+}
+
+fn job_row(line: &Listed, glance: &Glance, language: &str) -> JobRow {
+    let t = |turkish, english| either(language, turkish, english).to_string();
+    let (first, more) = (line.job.sources.first().map_or("", String::as_str), line.job.sources.len().saturating_sub(1));
+    let title = if more > 0 { format!("{} (+{more})", last_part(first)) } else { last_part(first).to_string() };
+    let route = format!("{} → {}", jobs::drive_of(first), line.job.destination);
+    let paused = line.transfer.pause_flag.load(Ordering::Relaxed);
+    let percent = || format_percent(share_of(&glance.stats) * 100.0, language);
+    let (state, note) = match line.phase {
+        Phase::Waiting => (JobState::Waiting, match &line.waits_for {
+            Some(disk) => t("{next} boşalınca başlar", "Starts when {next} is free").replace("{next}", disk),
+            None => t("Başlamak üzere", "About to start"),
+        }),
+        Phase::Running if glance.asking => (JobState::Asking, t("Cevabını bekliyor", "Waiting for your answer")),
+        Phase::Running if paused => (JobState::Held, listed(language, &[percent(), t("duraklatıldı", "paused")])),
+        Phase::Running if glance.status == "scanning" => (JobState::Running, t("Dosyalar hesaplanıyor…", "Looking up the files…")),
+        Phase::Running => (JobState::Running, match glance.phase {
+            Some(phase) => phase_text(phase, language),
+            None => listed(language, &[percent(), format_speed(glance.stats.current_speed_bps)]),
+        }),
+        Phase::Canceling => (JobState::Canceled, t("İptal edildi", "Canceled")),
+        Phase::Over if glance.has_failed() => (JobState::Failed, failure_text(glance.stats.failed_files, language)),
+        Phase::Over if glance.status == "canceled" => (JobState::Canceled, t("İptal edildi", "Canceled")),
+        Phase::Over if glance.stats.skipped_files > 0 => (JobState::Done, skipped_text(glance.stats.skipped_files, language)),
+        Phase::Over => (JobState::Done, t("Bitti", "Done")),
+    };
+    let size = if glance.stats.total_bytes > 0 { format_bytes(glance.stats.total_bytes) } else { String::new() };
+    let font = |text: &str| font_for(text, language, "Segoe UI").into();
+    JobRow {
+        id: line.transfer.id as i32,
+        title_font: font(&title),
+        title: title.into(),
+        route_font: font(&route),
+        route: route.into(),
+        note_font: font(&note),
+        note: note.into(),
+        size: size.into(),
+        state,
+        fraction: share_of(&glance.stats),
+        shown: false,
     }
 }
 
@@ -1253,6 +1531,8 @@ fn file_row(desk: &Desk, row: Row, context: &RowContext) -> FileRow {
 /// The speed at every point of the way.
 #[derive(Default)]
 struct Curve {
+    /// Which run of its transfer it belongs to.
+    run: u64,
     /// Share of the bytes from 0 to 1, and bytes per second there.
     points: Vec<(f32, f32)>,
     peak: f32,
@@ -1386,6 +1666,29 @@ mod tests {
         assert_eq!(transfer_headline(&transfer, Stage::Running, true, "tr"), "Cevabını bekliyor");
         transfer.stats.failed_files = 3;
         assert_eq!(transfer_headline(&transfer, Stage::Failed, false, "tr"), "3 dosya aktarılamadı");
+    }
+
+    #[test]
+    fn a_row_says_what_its_transfer_does() {
+        let row = |phase, status: &str, change: &dyn Fn(&mut Glance)| {
+            let job = Job { sources: vec![r"E:\Part4".into(), r"E:\b".into()], destination: r"F:\Film".into(), ..Default::default() };
+            let line = Listed { job: job.into(), phase, waits_for: Some("F:".into()), ..Listed::nothing() };
+            let mut glance = Glance { status: status.into(), ..Default::default() };
+            glance.stats.overall_percentage = 7.9;
+            change(&mut glance);
+            job_row(&line, &glance, "tr")
+        };
+        let same = |_: &mut Glance| {};
+        let waiting = row(Phase::Waiting, "scanning", &same);
+        assert_eq!((waiting.title.as_str(), waiting.route.as_str()), ("Part4 (+1)", r"E: → F:\Film"));
+        assert_eq!((waiting.state, waiting.note.as_str()), (JobState::Waiting, "F: boşalınca başlar"));
+        assert_eq!(row(Phase::Running, "transferring", &same).note, "%7, 0.0 MB/s");
+        let verifying = row(Phase::Running, "transferring", &|g| g.phase = Some(crate::FilePhase::Verifying { percent: 31 }));
+        assert_eq!(verifying.note, "Doğrulanıyor 31%");
+        assert_eq!(row(Phase::Running, "transferring", &|g| g.asking = true).state, JobState::Asking);
+        assert_eq!(row(Phase::Over, "completed", &|g| g.stats.failed_files = 2).note, "2 dosya aktarılamadı");
+        assert_eq!(row(Phase::Over, "canceled", &same).state, JobState::Canceled);
+        assert_eq!(row(Phase::Over, "completed", &same).note, "Bitti");
     }
 
     #[test]

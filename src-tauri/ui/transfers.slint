@@ -1,0 +1,214 @@
+// The list of transfers beside the files: what runs, what waits and for which disk, what is over.
+// Every row fills with its own progress.
+
+import { Dir, Icon, QuietButton } from "common.slint";
+import { Icons } from "icons.slint";
+import { Look } from "look.slint";
+import { Fill, Label, Line, ListView, Say } from "widgets.slint";
+
+export enum JobState { waiting, running, held, asking, done, failed, canceled }
+
+export struct JobRow {
+    id: int,
+    title: string,
+    title-font: string,
+    /// From which drive to which folder.
+    route: string,
+    route-font: string,
+    /// How far it is, what it waits for or how it ended.
+    note: string,
+    note-font: string,
+    size: string,
+    state: JobState,
+    /// 0 to 1.
+    fraction: float,
+    /// The one whose files are shown.
+    shown: bool,
+}
+
+component Row inherits FocusScope {
+    in property <JobRow> job;
+    in property <string> pause-text;
+    in property <string> resume-text;
+    callback chosen;
+    /// What the button of the row does depends on its state.
+    callback acted;
+
+    private property <color> tone: root.job.state == JobState.done ? Look.good
+        : root.job.state == JobState.running ? Look.text
+        : root.job.state == JobState.held || root.job.state == JobState.asking ? Look.hold
+        : root.job.state == JobState.waiting ? Look.faint
+        : Look.bad;
+
+    height: 78px;
+    focus-on-click: false;
+    accessible-role: list-item;
+    accessible-label: root.job.title;
+    accessible-description: root.job.note;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.job.shown;
+    accessible-action-default => { root.chosen(); }
+    key-pressed(event) => {
+        if (event.text == Key.Return || event.text == " ") {
+            root.chosen();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        x: 6px;
+        y: 2px;
+        width: root.width - 12px;
+        height: root.height - 4px;
+        border-radius: 10px;
+        background: root.job.shown ? Look.raised : touch.has-hover ? Look.raised.with-alpha(0.5) : transparent;
+        clip: true;
+        Fill {
+            fraction: root.job.state == JobState.running || root.job.state == JobState.held || root.job.state == JobState.asking ? root.job.fraction
+                : root.job.state == JobState.waiting ? 0 : 1;
+            radius: 10px;
+            tint: root.job.state == JobState.running ? Look.good-fill
+                : root.job.state == JobState.held || root.job.state == JobState.asking ? Look.hold-fill
+                : root.job.state == JobState.done ? Look.good-fill.with-alpha(0.09)
+                : root.job.state == JobState.failed ? Look.bad-fill : transparent;
+        }
+        Rectangle {
+            border-radius: 10px;
+            border-width: root.has-focus ? 2px : root.job.shown ? 1px : 0px;
+            border-color: root.has-focus ? Look.focus : Look.edge;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.chosen(); }
+    }
+    Label {
+        x: Dir.x(17px, self.width, root.width);
+        y: 10px;
+        width: root.width - 17px - 46px;
+        text: root.job.title;
+        tip: root.job.title;
+        font-family: root.job.title-font;
+        color: Look.text;
+        font-size: 13px;
+        font-weight: 600;
+    }
+    Label {
+        x: Dir.x(17px, self.width, root.width);
+        y: 30px;
+        width: root.width - 17px - 46px;
+        text: root.job.route;
+        tip: root.job.route;
+        font-family: root.job.route-font;
+        color: Look.soft;
+        font-size: 12px;
+    }
+    Label {
+        x: Dir.x(17px, self.width, root.width);
+        y: 51px;
+        width: root.width - 34px - size.preferred-width - 8px;
+        text: root.job.note;
+        tip: root.job.note;
+        font-family: root.job.note-font;
+        color: root.tone;
+        font-size: 12px;
+        font-weight: root.job.state == JobState.running ? 600 : 400;
+    }
+    size := Text {
+        x: Dir.x(root.width - self.preferred-width - 17px, self.preferred-width, root.width);
+        y: 51px;
+        text: root.job.size;
+        color: Look.soft;
+        font-size: 12px;
+    }
+    // A question is answered beside the list.
+    if root.job.state != JobState.asking: QuietButton {
+        x: Dir.x(root.width - self.width - 12px, self.width, root.width);
+        y: 9px;
+        width: 28px;
+        height: 28px;
+        inset: 7px;
+        icon-size: 14px;
+        hover-color: Look.hover;
+        tip: root.job.state == JobState.waiting ? Say.t("Şimdi başlat", "Start now")
+            : root.job.state == JobState.running ? root.pause-text
+            : root.job.state == JobState.held ? root.resume-text
+            : Say.t("Bu aktarımı listeden kaldır", "Remove this transfer from the list");
+        outline: root.job.state == JobState.waiting || root.job.state == JobState.held ? Icons.play
+            : root.job.state == JobState.running ? Icons.pause : Icons.x;
+        filled-icon: self.outline != Icons.x;
+        clicked => { root.acted(); }
+    }
+}
+
+export component TransferList inherits Rectangle {
+    in property <[JobRow]> jobs;
+    in property <string> pause-text;
+    in property <string> resume-text;
+    in property <bool> any-waiting;
+    in property <bool> any-finished;
+    /// The list for the next transfer is shown.
+    in property <bool> preparing;
+    callback prepare;
+    callback chosen(int);
+    callback acted(int);
+    callback clear-waiting;
+    callback clear-finished;
+
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Look.line;
+    background: Look.panel;
+    clip: true;
+
+    VerticalLayout {
+        padding: 1px;
+        Rectangle {
+            height: 52px;
+            QuietButton {
+                x: 8px;
+                y: 9px;
+                width: parent.width - 16px;
+                height: 34px;
+                icon-size: 14px;
+                outline: Icons.plus;
+                color: root.preparing ? Look.raised : transparent;
+                outline-color: root.preparing ? Look.edge : Look.line;
+                text-color: root.preparing ? Look.text : Look.soft;
+                text: Say.t("Yeni aktarım", "New transfer");
+                tip: Say.t("Başka dosyalar için yeni bir aktarım hazırla", "Prepare a new transfer for other files");
+                clicked => { root.prepare(); }
+            }
+        }
+        Rectangle { height: 1px; background: Look.line; }
+        Rectangle { height: 4px; }
+        ListView {
+            vertical-stretch: 1;
+            accessible-label: Say.t("Aktarımlar", "Transfers");
+            for job in root.jobs: Row {
+                width: parent.visible-width;
+                job: job;
+                pause-text: root.pause-text;
+                resume-text: root.resume-text;
+                chosen => { root.chosen(job.id); }
+                acted => { root.acted(job.id); }
+            }
+        }
+        if root.any-waiting || root.any-finished: VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+            if root.any-waiting: QuietButton {
+                height: 30px;
+                text: Say.t("Sırayı temizle", "Clear the queue");
+                hover-text-color: Look.bad;
+                clicked => { root.clear-waiting(); }
+            }
+            if root.any-finished: QuietButton {
+                height: 30px;
+                text: Say.t("Bitenleri temizle", "Clear finished");
+                clicked => { root.clear-finished(); }
+            }
+        }
+    }
+}
