@@ -91,7 +91,8 @@ export component SettingsPage inherits Rectangle {
     in property <bool> direct-io;
     in property <int> conflict-policy;
     in property <int> on-finish;
-    in property <bool> remember;
+    /// Who copies pasted files. 0: a window asks, 1: DeepNode Copy, 2: Windows Explorer.
+    in property <int> paste-with;
     in property <bool> menu-registered;
     /// The registration runs, which takes a few seconds.
     in property <bool> menu-busy;
@@ -111,7 +112,7 @@ export component SettingsPage inherits Rectangle {
     callback direct-io-toggled;
     callback conflict-policy-chosen(int);
     callback on-finish-chosen(int);
-    callback remember-toggled;
+    callback paste-with-chosen(int);
     callback register-menu;
     callback unregister-menu;
     callback update-mail;
@@ -231,11 +232,20 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                 }
-                Option {
-                    text: Say.t("Son seçimi hatırla", "Remember the last choice");
-                    hint: Say.t("Yapıştırınca açılan pencerede son seçtiğin işlem hazır gelir.", "The window that opens on paste offers what you chose last.");
-                    checked: root.remember;
-                    toggled => { root.remember-toggled(); }
+                Setting {
+                    title: Say.t("Dosya yapıştırınca", "When you paste files");
+                    hint: root.paste-with == 0 ? Say.t("Her seferinde hangi programın kullanılacağını soran pencere açılır.", "A window asks every time which program to use.")
+                        : Say.t("Pencere açılmaz, kopyalama ve taşıma bu programla hemen başlar.", "No window opens. Copying and moving start right away with this program.");
+                    Select {
+                        label: Say.t("Dosya yapıştırınca", "When you paste files");
+                        choices: [
+                            { text: Say.t("Bana sor", "Ask me"), font: "" },
+                            { text: "DeepNode Copy", font: "" },
+                            { text: Say.t("Windows Gezgini", "Windows Explorer"), font: "" },
+                        ];
+                        current: root.paste-with;
+                        chosen(i) => { root.paste-with-chosen(i); }
+                    }
                 }
             }
             Group {

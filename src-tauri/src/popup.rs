@@ -40,6 +40,8 @@ pub struct Request {
     pub move_files: bool,
     /// Physical screen point for the window's top-left corner; the mouse pointer when missing.
     pub anchor: Option<(i32, i32)>,
+    /// DeepNode Copy was picked by name in a menu.
+    pub named: bool,
 }
 
 /// Asks the user and carries out the answer. Returns when this process has nothing left to do.
@@ -51,6 +53,19 @@ pub fn run(request: Request) {
 
     let settings = settings::load(&settings::path()).unwrap_or_default();
     let (language, strings) = texts::for_user(&settings);
+
+    match settings.settled(request.named) {
+        Some(Choice::Explorer) => {
+            log_engine("remembered choice: Explorer");
+            return leave_to_explorer(&request, strings);
+        }
+        Some(Choice::DeepnodeCopy) => match hand_over_unseen(&request) {
+            Ok(()) => return log_engine("remembered choice: DeepNode Copy"),
+            // Better to ask than to lose the job.
+            Err(e) => log_engine(&format!("the remembered choice failed, asking instead: {e}")),
+        },
+        None => {}
+    }
 
     let request = Rc::new(request);
     let answer = Rc::new(Cell::new(None));
@@ -76,9 +91,25 @@ pub fn run(request: Request) {
 
     log_engine(&format!("choice window closed: answer={:?}", answer.get()));
     if answer.get() == Some(Choice::Explorer) {
-        if let Err(e) = explorer_copy(&request) {
-            log_engine(&format!("Explorer copy failed: {e}"));
-            show_error(strings, &e);
+        leave_to_explorer(&request, strings);
+    }
+}
+
+fn leave_to_explorer(request: &Request, strings: &Strings) {
+    if let Err(e) = explorer_copy(request) {
+        log_engine(&format!("Explorer copy failed: {e}"));
+        show_error(strings, &e);
+    }
+}
+
+/// Passes the job on without a window, and waits until the main app has it.
+fn hand_over_unseen(request: &Request) -> std::io::Result<()> {
+    let mut hand_over = HandOver::start(request, request.anchor)?;
+    loop {
+        match hand_over.progress() {
+            Progress::Waiting => std::thread::sleep(Duration::from_millis(30)),
+            Progress::Done => return Ok(()),
+            Progress::Failed => return Err(std::io::Error::other("the main app ended")),
         }
     }
 }
@@ -117,7 +148,11 @@ fn fill_texts(popup: &ChoicePopup, request: &Request, settings: &Settings, langu
     popup.set_settings_label(t("Bu pencerenin ayarları", "Settings of this window").into());
     popup.set_remember_label(t("Son seçimi hatırla", "Remember the last choice").into());
     popup.set_remember_description(
-        t("Bu pencere bir sonraki açılışında son seçtiğin işlemle gelir.", "Next time, this window offers what you chose last.").into(),
+        t(
+            "Bir daha bu pencere açılmaz, iş son seçtiğin programla hemen başlar. Pencereyi Ayarlar'dan geri getirebilirsin.",
+            "This window won't open again. Jobs start right away with the program you chose last. You can turn this off in the settings.",
+        )
+        .into(),
     );
 }
 

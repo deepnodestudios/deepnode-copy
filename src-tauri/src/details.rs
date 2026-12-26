@@ -55,6 +55,9 @@ const CORNER: f32 = 14.0;
 const VERIFY_MODES: [&str; 3] = ["always", "ondifference", "never"];
 const CONFLICT_POLICIES: [&str; 5] = ["ask", "older", "rename", "skip", "overwrite"];
 const FINISH_ACTIONS: [&str; 5] = ["do_nothing", "close_app", "sleep", "hibernate", "shutdown"];
+/// The window asks, or one of the two starts at once.
+const PASTE_WITH: [Option<settings::Choice>; 3] =
+    [None, Some(settings::Choice::DeepnodeCopy), Some(settings::Choice::Explorer)];
 const THEMES: [Option<Theme>; 3] = [None, Some(Theme::Dark), Some(Theme::Light)];
 
 /// The Windows handle of the window, 0 before it was first shown.
@@ -1058,7 +1061,7 @@ impl Details {
         window.set_verify_mode(index(&VERIFY_MODES, &transfer.verify_mode));
         window.set_conflict_policy(index(&CONFLICT_POLICIES, &transfer.conflict_policy));
         window.set_on_finish(index(&FINISH_ACTIONS, &transfer.on_finish));
-        window.set_remember(self.settings.borrow().remember);
+        window.set_paste_with(PASTE_WITH.iter().position(|c| *c == self.settings.borrow().settled(false)).unwrap_or(0) as i32);
         let theme = self.settings.borrow().theme;
         window.set_theme(THEMES.iter().position(|t| *t == theme).unwrap_or(0) as i32);
         let dark = self.settings.borrow().is_dark();
@@ -1269,7 +1272,7 @@ fn connect(window: &DetailsWindow) {
     });
     window.on_on_finish_chosen(|i| with(|d| d.change_transfer_settings(|s| s.on_finish = FINISH_ACTIONS[i as usize].into())));
     window.on_direct_io_toggled(|| with(|d| d.change_transfer_settings(|s| s.direct_io = !s.direct_io)));
-    window.on_remember_toggled(|| with(|d| d.change_settings(|s| s.remember = !s.remember)));
+    window.on_paste_with_chosen(|i| with(|d| d.change_settings(|s| s.settle(PASTE_WITH[i as usize]))));
     window.on_language_chosen(|i| {
         with(|d| d.change_settings(|s| s.language = Some(texts::all()[i as usize].code.to_string())))
     });

@@ -68,7 +68,8 @@ pub const HASH_METHODS: [(&str, &str); 5] = [
 pub struct Settings {
     /// `None` until the user has chosen one: the language of Windows.
     pub language: Option<String>,
-    /// Preselect `last_choice` instead of DeepNode Copy.
+    /// Go on with `last_choice` without asking. Off until the user wants it: the choice window does
+    /// not appear any more then.
     pub remember: bool,
     pub last_choice: Option<Choice>,
     /// Colours of the windows; `None`: like the other windows of Windows.
@@ -79,13 +80,25 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { language: None, remember: true, last_choice: None, theme: None, transfer: None }
+        Self { language: None, remember: false, last_choice: None, theme: None, transfer: None }
     }
 }
 
 impl Settings {
     pub fn preselected(&self) -> Choice {
         self.last_choice.filter(|_| self.remember).unwrap_or(Choice::DeepnodeCopy)
+    }
+
+    /// The answer that needs no question. `named` when the user picked DeepNode Copy in a menu: then
+    /// Explorer is not what they want without being asked.
+    pub fn settled(&self, named: bool) -> Option<Choice> {
+        self.last_choice.filter(|&choice| self.remember && !(named && choice == Choice::Explorer))
+    }
+
+    /// Which program starts without a question; `None` brings the choice window back.
+    pub fn settle(&mut self, choice: Option<Choice>) {
+        self.remember = choice.is_some();
+        self.last_choice = choice.or(self.last_choice);
     }
 
     pub fn is_dark(&self) -> bool {
@@ -203,11 +216,29 @@ mod tests {
 
     #[test]
     fn choice_is_preselected_only_when_remembered() {
-        let mut settings = Settings { last_choice: Some(Choice::Explorer), ..Default::default() };
+        let mut settings = Settings { last_choice: Some(Choice::Explorer), remember: true, ..Default::default() };
         assert_eq!(settings.preselected(), Choice::Explorer);
         settings.remember = false;
         assert_eq!(settings.preselected(), Choice::DeepnodeCopy);
         assert_eq!(Settings::default().preselected(), Choice::DeepnodeCopy);
+    }
+
+    #[test]
+    fn nothing_is_asked_once_the_choice_is_remembered() {
+        let with = |remember, last_choice| Settings { remember, last_choice, ..Default::default() };
+        let (ours, explorer) = (Some(Choice::DeepnodeCopy), Some(Choice::Explorer));
+        assert_eq!(with(true, ours).settled(false), ours);
+        assert_eq!(with(true, explorer).settled(false), explorer);
+        assert_eq!(with(true, None).settled(false), None, "nothing was chosen yet");
+        assert_eq!(with(false, ours).settled(false), None);
+        assert_eq!(with(true, explorer).settled(true), None, "the menu says DeepNode Copy");
+        assert_eq!(Settings { last_choice: ours, ..Default::default() }.settled(false), None, "off by default");
+
+        let mut settings = with(true, ours);
+        settings.settle(explorer);
+        assert_eq!(settings.settled(false), explorer);
+        settings.settle(None);
+        assert_eq!((settings.settled(false), settings.last_choice), (None, explorer));
     }
 
     #[test]

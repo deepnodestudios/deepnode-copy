@@ -138,7 +138,7 @@ export component DetailsWindow inherits Window {
     in property <bool> direct-io;
     in property <int> conflict-policy;
     in property <int> on-finish;
-    in property <bool> remember;
+    in property <int> paste-with;
     in property <bool> menu-registered;
     in property <bool> menu-busy;
 
@@ -203,7 +203,7 @@ export component DetailsWindow inherits Window {
     callback direct-io-toggled;
     callback conflict-policy-chosen(int);
     callback on-finish-chosen(int);
-    callback remember-toggled;
+    callback paste-with-chosen(int);
     callback register-menu;
     callback unregister-menu;
 
@@ -421,7 +421,7 @@ export component DetailsWindow inherits Window {
                     direct-io: root.direct-io;
                     conflict-policy: root.conflict-policy;
                     on-finish: root.on-finish;
-                    remember: root.remember;
+                    paste-with: root.paste-with;
                     menu-registered: root.menu-registered;
                     menu-busy: root.menu-busy;
                     about-texts: root.about-texts;
@@ -438,7 +438,7 @@ export component DetailsWindow inherits Window {
                     direct-io-toggled => { root.direct-io-toggled(); }
                     conflict-policy-chosen(i) => { root.conflict-policy-chosen(i); }
                     on-finish-chosen(i) => { root.on-finish-chosen(i); }
-                    remember-toggled => { root.remember-toggled(); }
+                    paste-with-chosen(i) => { root.paste-with-chosen(i); }
                     register-menu => { root.register-menu(); }
                     unregister-menu => { root.unregister-menu(); }
                     update-mail => { root.update-mail(); }

@@ -311,7 +311,7 @@ export component ChoicePopup inherits Window {
                 x: Dir.x(root.width - self.width - 15px, self.width, root.width);
                 y: 37px;
                 width: 290px;
-                height: 92px;
+                height: note.preferred-height + 50px;
                 border-radius: 10px;
                 border-width: 1px;
                 border-color: Look.edge;
@@ -333,7 +333,7 @@ export component ChoicePopup inherits Window {
                     }
                     init => { self.focus(); }
                 }
-                Text {
+                note := Text {
                     x: 13px;
                     y: 36px;
                     width: parent.width - 26px;

@@ -76,6 +76,9 @@ pub struct LaunchArgs {
     /// The user picked DeepNode Copy for this job in the choice window (`--chosen`).
     #[serde(default)]
     pub chosen: bool,
+    /// Pasted with DeepNode Copy's own menu entry, which passes only the folder.
+    #[serde(skip)]
+    pub from_clipboard: bool,
     /// Temporary list files the sources were read from; see `consume_list_files`.
     #[serde(skip)]
     pub list_files: Vec<PathBuf>,
@@ -330,6 +333,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
     let mut on_finish = None;
     let mut popup_anchor = None;
     let mut chosen = false;
+    let mut from_clipboard = false;
     let mut list_files = Vec::new();
 
     if args.len() > 1 {
@@ -483,6 +487,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
             let (clip_files, clip_is_move) = get_clipboard_hdrop_info();
             if !clip_files.is_empty() {
                 sources = clip_files;
+                from_clipboard = true;
                 is_popup = true;
                 if !mode_explicit {
                     mode = if clip_is_move { "move" } else { "copy" }.to_string();
@@ -506,6 +511,7 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
         on_finish,
         popup_anchor,
         chosen,
+        from_clipboard,
         list_files,
     }
 }
@@ -3134,6 +3140,7 @@ fn main() {
             destination: launch_args.destination.unwrap_or_else(desktop_folder),
             move_files: launch_args.mode == "move",
             anchor: launch_args.popup_anchor,
+            named: launch_args.from_clipboard,
         });
         return;
     }
