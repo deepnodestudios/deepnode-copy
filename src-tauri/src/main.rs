@@ -4004,7 +4004,8 @@ mod cli_args_tests {
         use std::io::{BufRead, Write};
         use std::os::unix::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!("deepnode_sock_{}", uuid::Uuid::new_v4()));
+        // The path of a socket has to be short.
+        let dir = PathBuf::from(format!("/tmp/deepnode_sock_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let before = std::env::var("XDG_RUNTIME_DIR").ok();
         std::env::set_var("XDG_RUNTIME_DIR", &dir);
@@ -4047,7 +4048,7 @@ mod cli_args_tests {
     fn a_stale_socket_is_replaced() {
         use std::os::unix::net::{UnixListener, UnixStream};
 
-        let dir = std::env::temp_dir().join(format!("deepnode_stale_{}", uuid::Uuid::new_v4()));
+        let dir = PathBuf::from(format!("/tmp/deepnode_stale_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("deepnode-copy.sock");
         let old = UnixListener::bind(&path).unwrap();

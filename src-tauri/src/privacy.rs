@@ -126,7 +126,7 @@ mod tests {
             serde_json::from_str(include_str!("../../scripts/privacy_cases.json")).unwrap();
         assert!(!cases.is_empty());
         for (input, expected) in cases {
-            assert_eq!(strip_paths(&input), expected, "input: {input}");
+            assert_eq!(strip(&input, false), expected, "input: {input}");
         }
     }
 
