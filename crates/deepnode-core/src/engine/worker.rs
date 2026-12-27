@@ -514,11 +514,10 @@ impl Drop for SideBySide {
 }
 
 fn key(path: &Path) -> String {
-    // Windows ignores the case of names and treats both separators alike; unix does neither.
-    #[cfg(windows)]
-    { path.to_string_lossy().replace('/', "\\").to_lowercase() }
-    #[cfg(unix)]
-    { path.to_string_lossy().into_owned() }
+    // Two names that differ only in case are one file on Windows, on a Mac and on most memory
+    // sticks. Where they are two, one of them merely waits a moment for the other.
+    let key = path.to_string_lossy().to_lowercase();
+    if cfg!(windows) { key.replace('/', "\\") } else { key }
 }
 
 #[cfg(test)]

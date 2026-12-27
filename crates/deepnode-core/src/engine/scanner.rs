@@ -316,7 +316,7 @@ fn normalize_for_compare(path: &Path) -> String {
     s
 }
 
-/// Unix names are case-sensitive and only '/' separates; the root itself stays "/".
+/// Only '/' separates; the root itself stays "/". A Mac takes names that differ in case for one.
 #[cfg(unix)]
 fn normalize_for_compare(path: &Path) -> String {
     let absolute = if path.is_absolute() {
@@ -330,7 +330,7 @@ fn normalize_for_compare(path: &Path) -> String {
     while s.len() > 1 && s.ends_with('/') {
         s.pop();
     }
-    s
+    if cfg!(target_os = "macos") { s.to_lowercase() } else { s }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
