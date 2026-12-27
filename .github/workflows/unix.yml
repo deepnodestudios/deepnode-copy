@@ -38,7 +38,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox picom zenity imagemagick x11-utils xdotool libxkbcommon-x11-0 fonts-noto-core
+          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox picom zenity dbus-x11 xdg-desktop-portal-gtk imagemagick x11-utils xdotool libxkbcommon-x11-0 fonts-noto-core
       - run: cargo test -p deepnode-gui
         continue-on-error: true # the pictures are wanted all the same
       - run: cargo build -p deepnode-gui
@@ -57,6 +57,8 @@ jobs:
             # Our windows have transparent corners: without a compositor a picture of the screen leaves them out.
             picom --backend xrender > /dev/null 2>&1 & sleep 1
             shot() { import -window root "shots/$1.png"; }
+            # The dialogs come from a service of the session, which has to know this screen.
+            eval "$(dbus-launch --sh-syntax)"; export DBUS_SESSION_BUS_ADDRESS
           else
             shot() { screencapture -x "shots/$1.png"; }
           fi
@@ -76,7 +78,7 @@ jobs:
             click 422 123; shot 6-settings
             click 328 123; shot 7-history
             click 200 123; click 268 174; shot 8-new
-            click 1041 240; sleep 3; shot 9-browse; xwininfo -root -tree | grep -E '"[A-Za-z].*[0-9]{3}x' | head -8
+            click 1080 240; sleep 8; shot 9-browse; xwininfo -root -tree | grep -E '"[A-Za-z].*[0-9]{3}x' | head -8
             xdotool key Escape; sleep 1
             # The same folder again: every file exists already, so the program has to ask.
             (cd work && "$app" copy source target); sleep 3; shot 10-question
