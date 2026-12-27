@@ -4,6 +4,7 @@ name: Linux and macOS
 on:
   push:
     branches: [claude/linux]
+    paths-ignore: [.github/workflows/dialog.yml]
 permissions:
   contents: read
 jobs:
