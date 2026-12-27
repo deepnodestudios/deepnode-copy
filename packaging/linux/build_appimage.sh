@@ -172,7 +172,7 @@ ln -s "deepnode-copy.png" "$APPDIR/.DirIcon"
 # The window library loads these by name, and not every system has them.
 mkdir -p "$APPDIR/usr/lib"
 for library in libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
-  found="$(ldconfig -p | awk -v name="$library" '$1 == name { print $NF; exit }')"
+  found="$(ldconfig -p | awk -v name="$library" '$1 == name && !seen++ { print $NF }')"
   if [[ -z "$found" ]]; then
     printf 'Error: %s is not installed on this computer.\n' "$library" >&2
     exit 1
