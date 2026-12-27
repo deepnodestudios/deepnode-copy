@@ -118,7 +118,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox picom imagemagick desktop-file-utils libxkbcommon-x11-0 libxcb-xkb1
+          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox picom imagemagick desktop-file-utils libxkbcommon-x11-0 libxcb-xkb1 xdotool dbus-x11 nemo python3-gi gir1.2-gtk-3.0 python3-nautilus gir1.2-nautilus-3.0
           cargo build --release -p deepnode-gui
           strip target/release/deepnode-gui
           desktop-file-validate packaging/linux/deepnode-copy.desktop
@@ -132,6 +132,8 @@ jobs:
           openbox & sleep 1; picom --backend xrender & sleep 1
           deepnode-copy /usr/share/doc/bash & sleep 6; import -window root dist/installed.png
           pgrep -fl deepnode-copy && echo "INSTALLED PROGRAM RUNS"; pkill deepnode-copy || true
+          eval "$(dbus-launch --sh-syntax)"; export DBUS_SESSION_BUS_ADDRESS
+          bash packaging/trial/desktop_linux.sh dist/trial || true
           chmod +x dist/*.AppImage; dist/*.AppImage /usr/share/doc/bash & sleep 8; import -window root dist/appimage.png; grep xkbcommon-x11 /proc/$(pgrep -f usr/bin/deepnode-copy | head -1)/maps | head -1
           pgrep -fl deepnode-copy && echo "APPIMAGE PROGRAM RUNS"; pkill deepnode-copy || true
           sudo apt-get remove -yq deepnode-copy; command -v deepnode-copy || echo "REMOVED"
