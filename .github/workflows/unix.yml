@@ -80,7 +80,7 @@ jobs:
             click 422 123; shot 6-settings
             click 328 123; shot 7-history
             click 200 123; click 268 174; shot 8-new
-            click 1080 240; sleep 8; shot 9-browse; xwininfo -root -tree | grep -E '"[A-Za-z].*[0-9]{3}x' | head -8
+            click 1041 240; sleep 8; shot 9-browse; xwininfo -root -tree | grep -E '"[A-Za-z].*[0-9]{3}x' | head -8
             xdotool key Escape; sleep 1
             # The same folder again: every file exists already, so the program has to ask.
             (cd work && "$app" copy source target); sleep 3; shot 10-question
