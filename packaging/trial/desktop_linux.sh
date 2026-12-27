@@ -24,8 +24,8 @@ import -window root "$out/nemo.png"
 window="$(xdotool search --onlyvisible --class nemo | tail -1)"
 xdotool windowactivate --sync "$window"; sleep 1; xdotool key ctrl+a; sleep 1; xdotool key Menu; sleep 2
 import -window root "$out/nemo-menu.png"
-# The entry is found by its first letters.
-xdotool type --delay 120 "Copy or"; sleep 1; import -window root "$out/nemo-chosen.png"; xdotool key Return; sleep 5
+# The second entry, after "Open With".
+xdotool key Down; sleep 0.3; xdotool key Down; sleep 1; import -window root "$out/nemo-chosen.png"; xdotool key Return; sleep 5
 import -window root "$out/nemo-after.png"
 grep "command line args\|Command line args" "$log" | cut -c1-300
 pkill -x nemo; pkill -x deepnode-copy; sleep 1
