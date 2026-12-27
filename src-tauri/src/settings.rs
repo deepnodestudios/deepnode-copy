@@ -1,6 +1,6 @@
 //! The settings: language, the choice window's memory and how transfers run. They live in
-//! `%APPDATA%\DeepNodeCopy\settings.json`, which every process of the app reads and writes. Versions
-//! up to 0.3.7 kept them in the browser storage of their web page.
+//! `settings.json` inside the data folder of the system, which every process of the app reads and
+//! writes. Versions up to 0.3.7 kept them in the browser storage of their web page.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -66,13 +66,13 @@ pub const HASH_METHODS: [(&str, &str); 5] = [
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    /// `None` until the user has chosen one: the language of Windows.
+    /// `None` until the user has chosen one: the language of the system.
     pub language: Option<String>,
     /// Go on with `last_choice` without asking. Off until the user wants it: the choice window does
     /// not appear any more then.
     pub remember: bool,
     pub last_choice: Option<Choice>,
-    /// Colours of the windows; `None`: like the other windows of Windows.
+    /// Colours of the windows; `None`: like the other windows of the system.
     pub theme: Option<Theme>,
     /// `None` until the user has changed one, or those of an older version were carried over.
     pub transfer: Option<TransferSettings>,
@@ -102,12 +102,13 @@ impl Settings {
     }
 
     pub fn is_dark(&self) -> bool {
-        self.theme.map_or_else(windows_is_dark, |theme| theme == Theme::Dark)
+        self.theme.map_or_else(system_is_dark, |theme| theme == Theme::Dark)
     }
 }
 
 /// The colours the user has chosen in Windows for its apps.
-fn windows_is_dark() -> bool {
+#[cfg(windows)]
+fn system_is_dark() -> bool {
     use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let (mut light, mut size) = (0u32, 4u32);
@@ -119,11 +120,26 @@ fn windows_is_dark() -> bool {
     read.is_err() || light == 0
 }
 
+/// What Slint reports for the system scheme; dark while it is unknown.
+#[cfg(unix)]
+fn system_is_dark() -> bool {
+    SYSTEM_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Takes the scheme of the system from a shown window, so `is_dark` can follow it. True if it changed.
+#[cfg(unix)]
+pub fn observe_color_scheme(window: &slint::Window) -> bool {
+    use slint::private_unstable_api::re_exports::{ColorScheme, WindowInner};
+    let scheme = WindowInner::from_pub(window).context().color_scheme(None);
+    let dark = !matches!(scheme, ColorScheme::Light);
+    SYSTEM_DARK.swap(dark, std::sync::atomic::Ordering::Relaxed) != dark
+}
+
 pub fn path() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("DeepNodeCopy"))
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("settings.json")
+    crate::data_folder().join("settings.json")
 }
 
 /// `None` when nothing (readable) was stored yet.

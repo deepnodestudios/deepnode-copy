@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deepnode_core::io::{DiskDetector, Medium};
-use tauri::AppHandle;
 
 use crate::desk::last_part;
+use crate::platform::AppHandle;
 use crate::screens::{self, Screen};
 use crate::settings::TransferSettings;
 use crate::{details, log_engine, signals, AppState, CurrentTransferState, FilePhase, Transfer, TransferRequest};
@@ -388,6 +388,7 @@ fn places_of(sources: &[String], destination: &String) -> Vec<Place> {
     places
 }
 
+#[cfg(windows)]
 pub fn disks_of(sources: &[String], destination: &String) -> Vec<Medium> {
     places_of(sources, destination).into_iter().map(|place| place.medium).collect()
 }
@@ -589,7 +590,7 @@ fn run(app: &AppHandle, state: &AppState, start: Start) {
     log_engine(&format!("transfer {} starts", transfer.id));
     state.transfer_claimed.notify_one();
     let (app, state) = (app.clone(), state.clone());
-    tauri::async_runtime::spawn(async move {
+    crate::platform::spawn(async move {
         // One that could not even start has no files to repeat.
         let again = again && !transfer.last_failed_items.lock().await.is_empty();
         let started = if again {
@@ -677,16 +678,17 @@ pub fn install_update(app: &AppHandle, state: &AppState, update: Update) {
         jobs.reserved = true;
     }
     let (app, state) = (app.clone(), state.clone());
-    tauri::async_runtime::spawn(async move { change_over(&app, &state, update).await });
+    crate::platform::spawn(async move { change_over(&app, &state, update).await });
 }
 
 /// Ends the app for an update. Everything is reserved, so jobs that arrive have to wait: for the
 /// next process, or for this one if the installer does not start.
 async fn change_over(app: &AppHandle, state: &AppState, update: Update) {
     details::post(|details| details.about().installs(details));
+    #[cfg(windows)]
     if update == Update::Downloaded {
         // Checks the signature, which takes a moment.
-        let started = tauri::async_runtime::spawn_blocking(crate::install_app_update).await;
+        let started = crate::platform::spawn_blocking(crate::install_app_update).await;
         if let Err(reason) = started.unwrap_or_else(|e| Err(e.to_string())) {
             log_engine(&format!("the update could not be installed: {reason}"));
             details::post(move |details| details.about().show_install_error(details, reason));
@@ -739,13 +741,13 @@ pub fn close_if_idle(app: &AppHandle, state: &AppState) {
             return;
         }
     }
-    tauri::async_runtime::spawn(crate::finish_closing(app.clone(), state.clone()));
+    crate::platform::spawn(crate::finish_closing(app.clone(), state.clone()));
 }
 
 /// "Close when finished". The small window has its own countdown, which the user can hold.
 pub fn close_when_finished(app: &AppHandle, state: &AppState) {
     let (app, state) = (app.clone(), state.clone());
-    tauri::async_runtime::spawn(async move {
+    crate::platform::spawn(async move {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         if state.screen() == Screen::Details {
             close_if_idle(&app, &state);

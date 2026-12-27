@@ -106,6 +106,7 @@ export component DetailsWindow inherits Window {
     in property <int> speed-version;
     pure callback speed-curve(float, float, bool, bool, int) -> string;
     in-out property <string> destination;
+    in property <string> target-placeholder;
     in property <bool> can-start;
     in property <bool> can-retry;
     in property <string> copy-text;
@@ -141,6 +142,7 @@ export component DetailsWindow inherits Window {
     in property <int> paste-with;
     in property <bool> menu-registered;
     in property <bool> menu-busy;
+    in property <bool> windows-group: true;
 
     // History
     in property <[SessionRow]> sessions;
@@ -350,6 +352,7 @@ export component DetailsWindow inherits Window {
                             can-retry: root.can-retry;
                             dropping: root.dropping;
                             text-font: root.text-font;
+                            target-placeholder: root.target-placeholder;
                             copy-text: root.copy-text;
                             move-text: root.move-text;
                             pause-text: root.labels.pause;
@@ -425,6 +428,7 @@ export component DetailsWindow inherits Window {
                     paste-with: root.paste-with;
                     menu-registered: root.menu-registered;
                     menu-busy: root.menu-busy;
+                    windows-group: root.windows-group;
                     about-texts: root.about-texts;
                     update-step: root.update-step;
                     update-version: root.update-version;

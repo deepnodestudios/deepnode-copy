@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use tauri::async_runtime::spawn;
+use crate::platform::spawn;
 
 use crate::details::{self, Details};
 use crate::jobs::{self, Update};
@@ -140,18 +140,30 @@ impl About {
     }
 
     pub fn download(&self, details: &Details) {
-        let Some(url) = self.url.borrow().clone() else {
-            details.window.set_update_error(details.strings().update_error.into());
-            return self.set_step(details, UpdateStep::DownloadFailed);
-        };
-        details.window.set_update_percent(0);
-        crate::set_download_state(Download::Running(0));
-        self.set_step(details, UpdateStep::Downloading);
-        spawn(async move {
-            if let Err(e) = crate::start_update_download(url).await {
-                crate::set_download_state(Download::Failed(e));
+        #[cfg(unix)]
+        {
+            // No installer there: the web site has the current version.
+            if let Err(e) = crate::open_external_url("https://deepnodestudios.net/deepnodecopy/") {
+                details.window.set_update_error(error_text(details.code(), &e.to_string()).into());
+                self.set_step(details, UpdateStep::DownloadFailed);
             }
-        });
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let Some(url) = self.url.borrow().clone() else {
+                details.window.set_update_error(details.strings().update_error.into());
+                return self.set_step(details, UpdateStep::DownloadFailed);
+            };
+            details.window.set_update_percent(0);
+            crate::set_download_state(Download::Running(0));
+            self.set_step(details, UpdateStep::Downloading);
+            spawn(async move {
+                if let Err(e) = crate::start_update_download(url).await {
+                    crate::set_download_state(Download::Failed(e));
+                }
+            });
+        }
     }
 
     pub fn install_staged(&self, details: &Details) {
@@ -184,6 +196,7 @@ impl About {
         self.set_step(details, UpdateStep::Installing);
     }
 
+    #[cfg(windows)]
     pub fn show_install_error(&self, details: &Details, reason: String) {
         details.window.set_update_error(error_text(details.code(), &reason).into());
         self.set_step(details, UpdateStep::DownloadFailed);

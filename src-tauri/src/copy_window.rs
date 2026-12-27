@@ -1,14 +1,18 @@
 //! The small window that follows a transfer.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use slint::winit_030::WinitWindowAccessor;
 use slint::ComponentHandle;
 use deepnode_core::engine::events::ConflictInfo;
-use tauri::AppHandle;
+use crate::platform::AppHandle;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, POINT};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, SetForegroundWindow, WindowFromPoint, GA_ROOTOWNER,
 };
@@ -29,8 +33,10 @@ const CLOSES_AFTER: Duration = Duration::from_millis(2500);
 const REFRESH: Duration = Duration::from_millis(100);
 
 /// The Windows handle of the window, 0 before it was first shown.
+#[cfg(windows)]
 static HANDLE: AtomicIsize = AtomicIsize::new(0);
 
+#[cfg(windows)]
 pub fn handle() -> Option<isize> {
     Some(HANDLE.load(Ordering::Relaxed)).filter(|&handle| handle != 0)
 }
@@ -80,6 +86,9 @@ pub struct Follower {
     /// Where the pointer was when the window opened. The window opens around it after a click in
     /// the choice window, so only moving it shows that the user is busy here.
     resting_at: Cell<Option<(i32, i32)>>,
+    /// Where the pointer is on the window, as the window itself is told.
+    #[cfg(unix)]
+    pointer_at: Cell<Option<(i32, i32)>>,
 }
 
 impl Follower {
@@ -98,6 +107,8 @@ impl Follower {
             last_refresh: Cell::new(Instant::now()),
             asking_about: Cell::new(None),
             resting_at: Cell::new(None),
+            #[cfg(unix)]
+            pointer_at: Cell::new(None),
         })
     }
 
@@ -113,12 +124,17 @@ impl Follower {
         self.window.set_text_font(font_for(&format!("{}{}", labels.pause, labels.pin), language, "Segoe UI").into());
         self.window.set_labels(labels);
         self.window.set_rtl(language == "ar");
+        #[cfg(unix)]
+        settings::observe_color_scheme(self.window.window());
         self.window.set_dark(settings.is_dark());
         self.window.set_direct_io(settings.transfer.is_some_and(|transfer| transfer.direct_io));
         self.window.set_opening_details(false);
 
         self.closes_in.set(None);
+        #[cfg(windows)]
         self.resting_at.set(pointer());
+        #[cfg(unix)]
+        self.resting_at.set(None);
         self.choose();
         let followed = self.followed.borrow().clone();
         self.refresh(&followed, &followed.state.blocking_lock());
@@ -153,6 +169,7 @@ impl Follower {
     }
 
     /// Whoever started or messaged this process has passed on its foreground rights.
+    #[cfg(windows)]
     fn take_foreground(&self) {
         if let Some(hwnd) = popup::handle_of(self.window.window()) {
             HANDLE.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -161,7 +178,33 @@ impl Follower {
         }
     }
 
+    #[cfg(unix)]
+    fn take_foreground(&self) {
+        self.window.window().with_winit_window(|window| window.focus_window());
+        // No system outline here: the window draws its own.
+        self.window.set_own_outline(true);
+    }
+
+    /// The first place the pointer is seen at after the window opened counts as resting.
+    #[cfg(unix)]
+    fn pointer_moved(&self, at: Option<(i32, i32)>) {
+        self.pointer_at.set(at);
+        if self.resting_at.get().is_none() {
+            self.resting_at.set(at);
+        }
+    }
+
+    /// Known only once the window is there, and it can change while it is.
+    #[cfg(unix)]
+    fn follow_system_colors(&self) {
+        if settings::observe_color_scheme(self.window.window()) {
+            self.window.set_dark(settings::load(&settings::path()).unwrap_or_default().is_dark());
+        }
+    }
+
     fn tick(&self) {
+        #[cfg(unix)]
+        self.follow_system_colors();
         // Held for longer only while a finished transfer is written to the history.
         self.choose();
         let followed = self.followed.borrow().clone();
@@ -228,12 +271,17 @@ impl Follower {
         let paused = followed.pause_flag.load(Ordering::Relaxed);
         let stage = if canceling { Stage::Canceled } else { stage_of(transfer, paused) };
 
-        let pointer = pointer();
-        if self.resting_at.get() != pointer {
-            self.resting_at.set(None);
-        }
-        let held = self.resting_at.get().is_none()
-            && popup::handle_of(self.window.window()).zip(pointer).is_some_and(|(window, at)| is_over(window, at));
+        #[cfg(windows)]
+        let held = {
+            let pointer = pointer();
+            if self.resting_at.get() != pointer {
+                self.resting_at.set(None);
+            }
+            self.resting_at.get().is_none()
+                && popup::handle_of(self.window.window()).zip(pointer).is_some_and(|(window, at)| is_over(window, at))
+        };
+        #[cfg(unix)]
+        let held = self.pointer_at.get().is_some_and(|at| self.resting_at.get().is_some_and(|resting| resting != at));
         self.window.set_held(held);
 
         // Failures and waiting jobs keep the window open: there is something left to see.
@@ -273,18 +321,20 @@ impl Follower {
 }
 
 /// Asked from Windows: a pointer that left while a button was held is not always reported.
+#[cfg(windows)]
 fn pointer() -> Option<(i32, i32)> {
     let mut pointer = POINT::default();
     unsafe { GetCursorPos(&mut pointer) }.ok().map(|_| (pointer.x, pointer.y))
 }
 
+#[cfg(windows)]
 fn is_over(window: HWND, (x, y): (i32, i32)) -> bool {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOTOWNER) == window }
 }
 
 /// What the buttons do. None of it may block the window's thread for long.
 fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
-    use tauri::async_runtime::{block_on, spawn};
+    use crate::platform::{block_on, spawn};
 
     fn with_followed(action: impl FnOnce(Transfer)) {
         ui_thread::with(|windows| {
@@ -293,6 +343,17 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
         });
     }
 
+    #[cfg(unix)]
+    window.window().on_winit_window_event(|_, event| {
+        use slint::winit_030::winit::event::WindowEvent;
+        let at = match event {
+            WindowEvent::CursorMoved { position, .. } => Some((position.x as i32, position.y as i32)),
+            WindowEvent::CursorLeft { .. } => None,
+            _ => return slint::winit_030::EventResult::Propagate,
+        };
+        ui_thread::with(|windows| windows.copy.pointer_moved(at));
+        slint::winit_030::EventResult::Propagate
+    });
     window.on_pause_or_resume(|| with_followed(|transfer| block_on(crate::toggle_pause(&transfer))));
     window.on_skip(|| with_followed(|transfer| crate::skip_current(&transfer)));
     // Asked while the window is drawn.

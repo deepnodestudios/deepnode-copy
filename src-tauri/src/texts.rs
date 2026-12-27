@@ -3,6 +3,7 @@
 use crate::settings::Settings;
 
 /// The texts that exist in all languages, taken from `texts.json` at build time.
+#[cfg_attr(unix, allow(dead_code))]
 pub struct Strings {
     pub code: &'static str,
     pub native_name: &'static str,
@@ -138,9 +139,9 @@ pub fn day_format(language: &str) -> &'static str {
     }
 }
 
-/// The language the user picked in the app, or the one Windows is shown in.
+/// The language the user picked in the app, or the one the system is shown in.
 pub fn for_user(settings: &Settings) -> (&'static str, &'static Strings) {
-    texts_for(settings.language.clone().or_else(windows_language).as_deref())
+    texts_for(settings.language.clone().or_else(system_language).as_deref())
 }
 
 /// The texts of a language by its code.
@@ -151,36 +152,57 @@ pub fn of(language: &str) -> &'static Strings {
 /// Latin texts use `latin`; the scripts below need a font that has them. The automatic fallback
 /// picks a Japanese font for every Chinese character and leaves out the simplified ones.
 pub fn font_for<'a>(text: &str, language: &str, latin: &'a str) -> &'a str {
-    let has = |range: std::ops::RangeInclusive<char>| text.chars().any(|c| range.contains(&c));
-    if has('\u{3040}'..='\u{30ff}') {
-        "Yu Gothic UI"
-    } else if has('\u{ac00}'..='\u{d7af}') {
-        "Malgun Gothic"
-    } else if has('\u{3400}'..='\u{9fff}') {
-        match language {
-            "ja" => "Yu Gothic UI",
-            "zh-TW" => "Microsoft JhengHei UI",
-            _ => "Microsoft YaHei UI",
+    // On unix the system font covers every script; an empty name lets Slint pick it.
+    #[cfg(unix)]
+    {
+        let _ = (text, language, latin);
+        ""
+    }
+    #[cfg(windows)]
+    {
+        let has = |range: std::ops::RangeInclusive<char>| text.chars().any(|c| range.contains(&c));
+        if has('\u{3040}'..='\u{30ff}') {
+            "Yu Gothic UI"
+        } else if has('\u{ac00}'..='\u{d7af}') {
+            "Malgun Gothic"
+        } else if has('\u{3400}'..='\u{9fff}') {
+            match language {
+                "ja" => "Yu Gothic UI",
+                "zh-TW" => "Microsoft JhengHei UI",
+                _ => "Microsoft YaHei UI",
+            }
+        } else if has('\u{0900}'..='\u{097f}') {
+            "Nirmala UI"
+        } else {
+            latin
         }
-    } else if has('\u{0900}'..='\u{097f}') {
-        "Nirmala UI"
-    } else {
-        latin
     }
 }
 
 /// Cascadia Code comes with Windows 11, Consolas with every Windows.
 pub fn mono_font() -> &'static str {
-    let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default();
-    if windows.join(r"Fonts\CascadiaCode.ttf").exists() {
-        "Cascadia Code"
-    } else {
-        "Consolas"
+    #[cfg(windows)]
+    {
+        let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default();
+        if windows.join(r"Fonts\CascadiaCode.ttf").exists() {
+            "Cascadia Code"
+        } else {
+            "Consolas"
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "monospace"
     }
 }
 
 /// The user's Windows display language, such as `de-DE`.
-fn windows_language() -> Option<String> {
+#[cfg(windows)]
+fn system_language() -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
     let (mut count, mut length) = (0u32, 0u32);
@@ -190,6 +212,20 @@ fn windows_language() -> Option<String> {
         GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, PWSTR(names.as_mut_ptr()), &mut length).ok()?;
         names.split(|&c| c == 0).next().map(String::from_utf16_lossy)
     }
+}
+
+/// Programs opened from the Finder get no locale variables.
+#[cfg(target_os = "macos")]
+fn system_language() -> Option<String> {
+    sys_locale::get_locale()
+}
+
+/// The language of the locale, such as `tr-TR` from `tr_TR.UTF-8`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_language() -> Option<String> {
+    let name = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))?;
+    let name = name.split(['.', '@']).next()?.replace('_', "-");
+    (!name.is_empty() && name != "C" && name != "POSIX").then_some(name)
 }
 
 /// The supported language closest to `wanted`; English when there is none.
@@ -231,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn chinese_text_gets_a_font_that_has_it() {
         assert_eq!(font_for(r"D:\Belgeler\ığüş.txt", "tr", "Consolas"), "Consolas");
         assert_eq!(font_for(r"D:\报告.txt", "tr", "Consolas"), "Microsoft YaHei UI");
@@ -240,13 +277,24 @@ mod tests {
         assert_eq!(font_for("कॉपी", "hi", "Consolas"), "Nirmala UI");
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn the_system_font_covers_every_script() {
+        assert_eq!(font_for("報告コピー복사कॉपी", "zh-CN", "Segoe UI"), "");
+        assert!(!mono_font().is_empty());
+    }
+
     /// Every text in the source: the Turkish one and what stands for it in English.
     fn texts_in_source() -> Vec<(String, Vec<String>)> {
         let mut found = Vec::new();
         for folder in ["src", "ui"] {
             let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(folder);
             for file in std::fs::read_dir(folder).unwrap() {
-                let source = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                let path = file.unwrap().path();
+                if path.is_dir() {
+                    continue; // `platform` shows no texts
+                }
+                let source = std::fs::read_to_string(path).unwrap();
                 let source = source.split("#[cfg(test)]").next().unwrap();
                 for call in ["t(", "either(", "in_language(", "counted(", ".text("] {
                     for (at, _) in source.match_indices(call) {

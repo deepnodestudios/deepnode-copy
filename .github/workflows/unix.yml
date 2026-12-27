@@ -21,6 +21,61 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test -p deepnode-core -p deepnode-db --no-fail-fast
 
+  # The program itself: its tests, and pictures of its windows during a real copy.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    continue-on-error: true
+    env:
+      SENTRY_DSN: "" # no reports from here
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox imagemagick x11-utils xdotool libxkbcommon-x11-0 fonts-noto-core
+      - run: cargo test -p deepnode-gui
+      - run: cargo build -p deepnode-gui
+      - name: Copy something and take pictures
+        shell: bash
+        run: |
+          set -x
+          mkdir -p shots work/source work/target
+          for i in $(seq 40); do head -c 200000 /dev/urandom > "work/source/photo $i.jpg"; done
+          head -c 6000000000 /dev/zero > work/big.bin
+          app="$PWD/target/debug/deepnode-gui"
+          if [ "$RUNNER_OS" = Linux ]; then
+            Xvfb :7 -screen 0 1400x900x24 & sleep 2
+            export DISPLAY=:7
+            openbox & sleep 1
+            shot() { import -window root "shots/$1.png"; }
+          else
+            shot() { screencapture -x "shots/$1.png"; }
+          fi
+          "$app" work/source work/big.bin > shots/output.txt 2>&1 &
+          sleep 8; shot 1-list
+          # From another folder: the second start has to pass on where its paths begin.
+          (cd work && time "$app" copy source target)
+          sleep 4; shot 2-copied
+          (cd work && "$app" copy big.bin target)
+          sleep 2; shot 3-running
+          sleep 25; shot 4-after
+          pgrep -fl deepnode-gui || echo "the program has ended"
+          diff -r work/source work/target/source && cmp work/big.bin work/target/big.bin && echo "ALL FILES ARRIVED"
+          if [ "$RUNNER_OS" = Linux ]; then log=~/.local/share/deepnode-copy; else log=~/Library/Application\ Support/DeepNode\ Copy; fi
+          ls -la "$log"; cp "$log/engine.log" shots/ || true
+          tail -60 "$log/engine.log"; cat shots/output.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-${{ matrix.os }}
+          path: shots
+
   # One report from each system, only when asked for in the commit message: does it arrive, and
   # without the names of files?
   report:

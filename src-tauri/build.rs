@@ -7,7 +7,11 @@ fn main() {
     generate_texts();
     generate_translations();
     slint_build::compile("ui/windows.slint").expect("the native windows must compile");
-    tauri_build::build();
+    // Tauri only builds on Windows; on unix the Slint windows are the whole app.
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        tauri_build::build();
+    }
 }
 
 /// Turns the translations in `texts.json` into the table that `src/texts.rs` includes. The struct

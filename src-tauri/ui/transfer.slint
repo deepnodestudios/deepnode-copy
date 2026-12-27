@@ -73,6 +73,7 @@ export component TransferBox inherits Rectangle {
     in property <bool> can-retry;
     in property <bool> dropping;
     in property <string> text-font;
+    in property <string> target-placeholder;
     in property <string> copy-text;
     in property <string> move-text;
     in property <string> pause-text;
@@ -302,7 +303,7 @@ export component TransferBox inherits Rectangle {
                 enabled: !root.active && !root.waiting;
                 text <=> root.destination;
                 label: Say.t("Hedef", "Target");
-                placeholder: Say.t("Hedef klasör, örneğin D:\\Yedekler", "Target folder, such as D:\\Backup");
+                placeholder: root.target-placeholder;
                 font: root.text-font;
                 edited(text) => { root.destination-edited(text); }
             }

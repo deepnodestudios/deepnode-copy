@@ -4,22 +4,27 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 use deepnode_core::engine::item::{FileItem, FileItemStatus};
 use deepnode_core::hash::hasher::HashAlgorithm;
 use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use tauri::async_runtime::{block_on, spawn};
-use tauri::AppHandle;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, POINT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE, SW_RESTORE,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, SW_RESTORE,
 };
 
 use crate::about::About;
@@ -31,6 +36,7 @@ use crate::copy_window::{
 use crate::desk::{last_part, target_of, Change, Desk, Row};
 use crate::history_page::HistoryPage;
 use crate::jobs::{self, Glance, Job, Listed, Mood, Overview, Phase, Refusal};
+use crate::platform::{block_on, spawn, AppHandle};
 use crate::rows::Rows;
 use crate::screens::{self, Screen};
 use crate::settings::{self, Settings, Theme, TransferSettings, HASH_METHODS};
@@ -58,8 +64,10 @@ const PASTE_WITH: [Option<settings::Choice>; 3] =
 const THEMES: [Option<Theme>; 3] = [None, Some(Theme::Dark), Some(Theme::Light)];
 
 /// The Windows handle of the window, 0 before it was first shown.
+#[cfg(windows)]
 static HANDLE: AtomicIsize = AtomicIsize::new(0);
 
+#[cfg(windows)]
 pub fn handle() -> Option<isize> {
     Some(HANDLE.load(Ordering::Relaxed)).filter(|&handle| handle != 0)
 }
@@ -69,7 +77,7 @@ pub fn bring_to_front() {
 }
 
 pub fn show_error(text: String) {
-    post(move |details| details.message(&text, MB_ICONERROR));
+    post(move |details| details.message(&text, popup::MessageKind::Error));
 }
 
 /// Runs something on the window's thread, if there is a window.
@@ -141,7 +149,10 @@ pub struct Details {
     /// Dropped files come one by one.
     dropped: RefCell<Vec<String>>,
     /// Time and place of the last press on the title bar, to recognize a double click.
+    #[cfg(windows)]
     last_press: Cell<Option<(Instant, POINT)>>,
+    #[cfg(unix)]
+    last_press: Cell<Option<Instant>>,
 
     pub history: HistoryPage,
     about: About,
@@ -216,6 +227,8 @@ impl Details {
         if self.state.screen() != Screen::Details {
             return; // replaced before it was drawn
         }
+        #[cfg(unix)]
+        settings::observe_color_scheme(self.window.window());
         self.load_settings();
         self.refresh();
         let window = self.window.window();
@@ -257,17 +270,28 @@ impl Details {
 
     /// Whoever started or messaged this process has passed on its foreground rights.
     pub fn bring_to_front(&self) {
-        let Some(hwnd) = self.hwnd() else { return };
-        HANDLE.store(hwnd.0 as isize, Ordering::Relaxed);
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        #[cfg(windows)]
+        {
+            let Some(hwnd) = self.hwnd() else { return };
+            HANDLE.store(hwnd.0 as isize, Ordering::Relaxed);
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
             }
-            let _ = SetForegroundWindow(hwnd);
+            self.window.set_own_outline(!popup::draw_outline(hwnd, self.window.get_dark()));
         }
-        self.window.set_own_outline(!popup::draw_outline(hwnd, self.window.get_dark()));
+        #[cfg(unix)]
+        {
+            let window = self.window.window();
+            window.set_minimized(false);
+            window.with_winit_window(|window| window.focus_window());
+            self.window.set_own_outline(true);
+        }
     }
 
+    #[cfg(windows)]
     pub fn hwnd(&self) -> Option<HWND> {
         popup::handle_of(self.window.window())
     }
@@ -284,17 +308,37 @@ impl Details {
         either(self.code(), turkish, english)
     }
 
-    /// A message box of Windows in front of this window, which stays alive behind it.
-    pub fn message(&self, text: &str, icon: MESSAGEBOX_STYLE) {
-        let owner = self.hwnd().map(|hwnd| hwnd.0 as isize);
-        let text = windows::core::HSTRING::from(error_text(self.code(), text));
-        std::thread::spawn(move || unsafe {
-            let owner = HWND(owner.unwrap_or_default() as *mut _);
-            MessageBoxW(owner, &text, windows::core::w!("DeepNode Copy"), MB_OK | icon)
-        });
+    /// A message box of the system in front of this window, which stays alive behind it.
+    pub fn message(&self, text: &str, kind: popup::MessageKind) {
+        #[cfg(windows)]
+        {
+            let icon = match kind {
+                popup::MessageKind::Error => MB_ICONERROR,
+                popup::MessageKind::Question => MB_ICONQUESTION,
+                popup::MessageKind::Information => MB_ICONINFORMATION,
+                popup::MessageKind::Warning => MB_ICONWARNING,
+            };
+            let owner = self.hwnd().map(|hwnd| hwnd.0 as isize);
+            let text = windows::core::HSTRING::from(error_text(self.code(), text));
+            std::thread::spawn(move || unsafe {
+                let owner = HWND(owner.unwrap_or_default() as *mut _);
+                MessageBoxW(owner, &text, windows::core::w!("DeepNode Copy"), MB_OK | icon)
+            });
+        }
+        #[cfg(unix)]
+        {
+            let text = error_text(self.code(), text);
+            std::thread::spawn(move || {
+                popup::message_box(&text, popup::MessageButtons::Ok, kind);
+            });
+        }
     }
 
     fn tick(&self) {
+        #[cfg(unix)]
+        if settings::observe_color_scheme(self.window.window()) {
+            self.window.set_dark(self.settings.borrow().is_dark());
+        }
         self.refresh();
         self.history.tick(self);
         if self.window.get_page() == Page::Settings {
@@ -736,7 +780,10 @@ impl Details {
     }
 
     fn pick_sources(&self, files: bool) {
+        #[cfg(windows)]
         let owner = self.hwnd().map(|hwnd| hwnd.0 as isize);
+        #[cfg(unix)]
+        let owner: Option<isize> = None;
         std::thread::spawn(move || {
             let picked = if files {
                 dialog::pick_files(owner)
@@ -752,7 +799,10 @@ impl Details {
 
     /// Asks for the target folder and then does what needs it.
     fn pick_destination(&self, then: impl FnOnce(&Details) + Send + 'static) {
+        #[cfg(windows)]
         let owner = self.hwnd().map(|hwnd| hwnd.0 as isize);
+        #[cfg(unix)]
+        let owner: Option<isize> = None;
         std::thread::spawn(move || match dialog::pick_folder(owner) {
             Ok(Some(folder)) => post(move |details| {
                 details.window.set_destination(folder.into());
@@ -812,7 +862,11 @@ impl Details {
     }
 
     pub fn copy_text(&self, text: &str) {
-        if let Some(Err(e)) = self.hwnd().map(|hwnd| clipboard::set_text(hwnd, text)) {
+        #[cfg(windows)]
+        let result = self.hwnd().map(|hwnd| clipboard::set_text(hwnd, text));
+        #[cfg(unix)]
+        let result = Some(clipboard::set_text(text));
+        if let Some(Err(e)) = result {
             log_engine(&format!("the clipboard could not be used: {e}"));
         }
     }
@@ -890,6 +944,7 @@ impl Details {
         self.add_sources(paths);
     }
 
+    #[cfg(windows)]
     fn pointer_is_on_target(&self) -> bool {
         let Some(hwnd) = self.hwnd() else { return false };
         let mut pointer = POINT::default();
@@ -904,6 +959,12 @@ impl Details {
             && (target.y..target.y + self.window.get_target_height()).contains(&y)
     }
 
+    /// The pointer is not reported here; a dropped folder joins the list instead.
+    #[cfg(unix)]
+    fn pointer_is_on_target(&self) -> bool {
+        false
+    }
+
     // ---- Transfers ----
 
     fn begin(&self, mode: String) {
@@ -911,7 +972,7 @@ impl Details {
             return;
         }
         if self.desk.borrow().sources.is_empty() {
-            return self.message(self.text("Dosya bulunamadı.", "No files found."), MB_ICONWARNING);
+            return self.message(self.text("Dosya bulunamadı.", "No files found."), popup::MessageKind::Warning);
         }
         let destination = crate::destination_folder(&self.window.get_destination());
         if destination.is_empty() {
@@ -951,7 +1012,7 @@ impl Details {
                 "Bu iş, süren bir aktarımın kullandığı dosyalara ihtiyaç duyuyor. O aktarım bitince kendiliğinden başlar.",
                 "This job needs files that a running transfer is using. It starts by itself when that one is done.",
             );
-            return self.message(text, MB_ICONINFORMATION);
+            return self.message(text, popup::MessageKind::Information);
         }
         self.refresh();
     }
@@ -980,6 +1041,7 @@ impl Details {
             Page::History => self.load_history(),
             Page::Settings => {
                 self.load_settings();
+                #[cfg(windows)]
                 look_up_context_menu();
                 self.about.opened(self);
             }
@@ -1010,7 +1072,7 @@ impl Details {
             Ok(settings) => {
                 self.settings.replace(settings);
             }
-            Err(e) => self.message(&format!("settings.json: {e}"), MB_ICONERROR),
+            Err(e) => self.message(&format!("settings.json: {e}"), popup::MessageKind::Error),
         }
         self.show_settings();
     }
@@ -1032,9 +1094,13 @@ impl Details {
         window.set_paste_with(PASTE_WITH.iter().position(|c| *c == self.settings.borrow().settled(false)).unwrap_or(0) as i32);
         let theme = self.settings.borrow().theme;
         window.set_theme(THEMES.iter().position(|t| *t == theme).unwrap_or(0) as i32);
+        window.set_windows_group(cfg!(windows));
+        #[cfg(unix)]
+        settings::observe_color_scheme(self.window.window());
         let dark = self.settings.borrow().is_dark();
         if window.get_dark() != dark {
             window.set_dark(dark);
+            #[cfg(windows)]
             if let Some(hwnd) = self.hwnd() {
                 popup::draw_outline(hwnd, dark);
             }
@@ -1056,6 +1122,11 @@ impl Details {
         window.set_move_text(strings.move_files.into());
         window.set_close_text(strings.close.into());
         window.set_labels(labels(language, strings));
+        let placeholder = either(language, "Hedef klasör, örneğin D:\\Yedekler", "Target folder, such as D:\\Backup");
+        // The example is a path of this system, with the same name.
+        #[cfg(unix)]
+        let placeholder = placeholder.replace("D:\\", if cfg!(target_os = "macos") { "/Users/me/" } else { "/home/me/" });
+        window.set_target_placeholder(placeholder.into());
         let languages = texts::all();
         window.set_language(languages.iter().position(|l| l.code == language).unwrap_or(0) as i32);
         let names = languages.iter().map(|l| choice(l.native_name, l.code));
@@ -1074,6 +1145,7 @@ impl Details {
     }
 
     /// Changes the entries in Explorer's context menu, which takes a few seconds.
+    #[cfg(windows)]
     fn change_context_menu(&self, register: bool) {
         self.window.set_menu_busy(true);
         let language = self.code();
@@ -1086,8 +1158,8 @@ impl Details {
             post(move |details| {
                 details.window.set_menu_busy(false);
                 match done {
-                    Ok(text) => details.message(&text, MB_ICONINFORMATION),
-                    Err(e) => details.message(&e, MB_ICONERROR),
+                    Ok(text) => details.message(&text, popup::MessageKind::Information),
+                    Err(e) => details.message(&e, popup::MessageKind::Error),
                 }
             });
             look_up_context_menu();
@@ -1097,13 +1169,21 @@ impl Details {
     // ---- The window itself ----
 
     fn drag(&self) {
-        let mut at = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut at) };
-        let limit = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
-        let double = self.last_press.replace(Some((Instant::now(), at))).is_some_and(|(time, place)| {
-            time.elapsed() <= limit && (place.x - at.x).abs() <= 4 && (place.y - at.y).abs() <= 4
-        });
-        if double {
+        #[cfg(windows)]
+        {
+            let mut at = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut at) };
+            let limit = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+            let double = self.last_press.replace(Some((Instant::now(), at))).is_some_and(|(time, place)| {
+                time.elapsed() <= limit && (place.x - at.x).abs() <= 4 && (place.y - at.y).abs() <= 4
+            });
+            if double {
+                self.last_press.set(None);
+                return self.toggle_maximized();
+            }
+        }
+        #[cfg(unix)]
+        if self.last_press.replace(Some(Instant::now())).is_some_and(|time| time.elapsed() <= Duration::from_millis(400)) {
             self.last_press.set(None);
             return self.toggle_maximized();
         }
@@ -1125,6 +1205,7 @@ impl Details {
     }
 }
 
+#[cfg(windows)]
 fn look_up_context_menu() {
     std::thread::spawn(|| {
         let registered = crate::is_shell_context_menu_registered();
@@ -1245,7 +1326,9 @@ fn connect(window: &DetailsWindow) {
         with(|d| d.change_settings(|s| s.language = Some(texts::all()[i as usize].code.to_string())))
     });
     window.on_theme_chosen(|i| with(|d| d.change_settings(|s| s.theme = THEMES[i as usize])));
+    #[cfg(windows)]
     window.on_register_menu(|| with(|d| d.change_context_menu(true)));
+    #[cfg(windows)]
     window.on_unregister_menu(|| with(|d| d.change_context_menu(false)));
 
     window.on_update_check(|| with(|d| d.about.check(d)));

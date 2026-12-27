@@ -1,12 +1,12 @@
 //! The thread that draws the app's windows, next to Tauri's event loop on the main one. Slint has a
-//! single event loop per process, so both windows live here.
+//! single event loop per process, so both windows live here. On unix the main thread runs the loop
+//! itself: macOS allows windows only there.
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use slint::winit_030::winit;
-use tauri::AppHandle;
+use crate::platform::AppHandle;
 
 use crate::copy_window::Follower;
 use crate::details::Details;
@@ -71,7 +71,13 @@ pub fn is_running() -> bool {
     thread.started && !thread.failed
 }
 
+#[cfg(unix)]
+pub fn has_failed() -> bool {
+    thread_state().failed
+}
+
 /// Runs a task on the thread, which is started for the first one.
+#[cfg_attr(unix, allow(unused_variables))]
 pub fn run(app: &AppHandle, state: &AppState, task: impl FnOnce(&Windows) + Send + 'static) {
     let start = {
         let mut thread = thread_state();
@@ -82,12 +88,16 @@ pub fn run(app: &AppHandle, state: &AppState, task: impl FnOnce(&Windows) + Send
         !std::mem::replace(&mut thread.started, true)
     };
     if start {
-        let (app, state) = (app.clone(), state.clone());
-        std::thread::spawn(move || run_thread(app, state));
-    } else {
-        // Fails only while the thread is still starting; it looks for tasks itself then.
-        let _ = slint::invoke_from_event_loop(run_tasks);
+        #[cfg(windows)]
+        {
+            let (app, state) = (app.clone(), state.clone());
+            std::thread::spawn(move || run_thread(app, state));
+            return;
+        }
+        // On unix the main thread starts the loop itself and takes the queued tasks along.
     }
+    // Fails only while the thread is still starting; it looks for tasks itself then.
+    let _ = slint::invoke_from_event_loop(run_tasks);
 }
 
 /// Runs a task on the thread; without windows there is nothing to do.
@@ -142,7 +152,19 @@ fn run_thread(app: AppHandle, state: AppState) {
     without_windows::take_over(app, state);
 }
 
+/// On unix the main thread owns the windows. Called once after everything is prepared.
+#[cfg(unix)]
+pub fn run_on_main(app: AppHandle, state: AppState) -> ! {
+    run_thread(app, state);
+    // `finish_closing` cleans up and ends the process; returning from `main` would cut it short.
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(windows)]
 fn select_backend() -> Result<(), slint::PlatformError> {
+    use slint::winit_030::winit;
     use winit::platform::windows::{CornerPreference, EventLoopBuilderExtWindows, WindowAttributesExtWindows};
     let mut event_loop = winit::event_loop::EventLoop::with_user_event();
     event_loop.with_any_thread(true); // the main one belongs to Tauri
@@ -153,4 +175,20 @@ fn select_backend() -> Result<(), slint::PlatformError> {
         .with_winit_event_loop_builder(event_loop)
         .with_winit_window_attributes_hook(|attributes| attributes.with_corner_preference(CornerPreference::Round))
         .select()
+}
+
+/// The loop is built on the calling thread, which is the main one.
+#[cfg(unix)]
+fn select_backend() -> Result<(), slint::PlatformError> {
+    let backend = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into());
+    // On Wayland winit cannot receive dropped files yet; its X11 window, which every common desktop
+    // offers there as well, can.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+        use slint::winit_030::winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11};
+        let mut event_loop = EventLoop::with_user_event();
+        event_loop.with_x11();
+        return backend.with_winit_event_loop_builder(event_loop).select();
+    }
+    backend.select()
 }

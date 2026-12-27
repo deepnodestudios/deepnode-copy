@@ -4,24 +4,36 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::AppHandle;
 use tokio::sync::{mpsc, Mutex};
 
 mod about;
+#[cfg(windows)]
+mod clipboard;
+#[cfg(unix)]
+#[path = "clipboard_unix.rs"]
 mod clipboard;
 mod copy_window;
 mod curve;
 mod desk;
 mod details;
+#[cfg(windows)]
+mod dialog;
+#[cfg(unix)]
+#[path = "dialog_unix.rs"]
 mod dialog;
 mod history_page;
 mod jobs;
+mod platform;
 mod popup;
 mod privacy;
 mod rows;
 mod screens;
 mod settings;
 mod signals;
+#[cfg(windows)]
+mod taskbar;
+#[cfg(unix)]
+#[path = "taskbar_unix.rs"]
 mod taskbar;
 mod texts;
 mod ui_thread;
@@ -31,6 +43,7 @@ mod ui {
     slint::include_modules!();
 }
 
+use crate::platform::AppHandle;
 use deepnode_core::conflict::policy::ConflictPolicy;
 use deepnode_core::engine::config::{TransferConfig, TransferMode, VerifyMode};
 use deepnode_core::engine::coordinator::TransferCoordinator;
@@ -40,23 +53,52 @@ use deepnode_core::engine::on_finish::{OnFinishAction, OnFinishExecutor};
 use deepnode_core::engine::scanner::{FileScanner, FolderPlan};
 use deepnode_core::engine::stats::TransferStats;
 use deepnode_core::hash::hasher::HashAlgorithm;
-use deepnode_core::{
-    clean_path_str, is_deepnode_temp_list, resolve_star_path, sanitize_path,
-    validate_filesystem_path, StarPathResolution,
-};
+use deepnode_core::{clean_path_str, is_deepnode_temp_list, validate_filesystem_path};
+#[cfg(windows)]
+use deepnode_core::{resolve_star_path, sanitize_path, StarPathResolution};
 use deepnode_db::Database;
 
-pub fn log_engine(msg: &str) {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(&appdata).join("DeepNodeCopy");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("engine.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            use std::io::Write;
-            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-            let _ = writeln!(f, "[{}] {}", timestamp, msg);
-            let _ = f.flush();
+/// Where settings, history and logs live.
+pub fn data_folder() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var("APPDATA")
+            .map(|a| PathBuf::from(a).join("DeepNodeCopy"))
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+    #[cfg(unix)]
+    {
+        let home = || PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()));
+        #[cfg(target_os = "macos")]
+        {
+            home().join("Library/Application Support/DeepNode Copy")
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home().join(".local/share"))
+                .join("deepnode-copy")
+        }
+    }
+}
+
+pub fn log_engine(msg: &str) {
+    // Without APPDATA there was nowhere to log, as before.
+    #[cfg(windows)]
+    if std::env::var_os("APPDATA").is_none() {
+        return;
+    }
+    let dir = data_folder();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("engine.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "[{}] {}", timestamp, msg);
+        let _ = f.flush();
     }
 }
 
@@ -204,6 +246,7 @@ pub struct AppState {
     jobs: Arc<std::sync::Mutex<jobs::Jobs>>,
     staged: Arc<std::sync::Mutex<Option<StagedSources>>>,
     screen: Arc<std::sync::Mutex<screens::Screen>>,
+    #[cfg(windows)]
     carrying_over: Arc<tokio::sync::Mutex<()>>,
     /// "Always on top".
     pinned: Arc<AtomicBool>,
@@ -227,6 +270,7 @@ impl AppState {
             jobs: Default::default(),
             staged: Default::default(),
             screen: Default::default(),
+            #[cfg(windows)]
             carrying_over: Default::default(),
             pinned: Default::default(),
             transfer_signal: Default::default(),
@@ -268,6 +312,7 @@ impl AppState {
     }
 }
 
+#[cfg(windows)]
 fn recombine_split_paths(tokens: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     let mut i = 0;
@@ -324,6 +369,7 @@ fn recombine_split_paths(tokens: &[String]) -> Vec<String> {
     result
 }
 
+#[cfg(windows)]
 fn parse_cli_args(args: &[String]) -> LaunchArgs {
     let mut sources = Vec::new();
     let mut destination = None;
@@ -519,6 +565,124 @@ fn parse_cli_args(args: &[String]) -> LaunchArgs {
     }
 }
 
+/// The running instance has another working folder: paths have to say where they start.
+#[cfg(unix)]
+fn absolute_args(mut args: Vec<String>) -> Vec<String> {
+    for i in 1..args.len() {
+        let is_verb = i == 1 && (args[1].eq_ignore_ascii_case("copy") || args[1].eq_ignore_ascii_case("move"));
+        let is_path = !is_verb && !args[i].starts_with("--") && !args[i].starts_with("*/") && args[i - 1] != "--mode";
+        if let Some(path) = is_path.then(|| std::path::absolute(&args[i]).ok()).flatten() {
+            args[i] = path.to_string_lossy().into_owned();
+        }
+    }
+    args
+}
+
+/// `copy`/`move SOURCES... DESTINATION`, or paths only, which go on the list. Options start with
+/// `--`; an argument that starts with `/` is a path there, never an option.
+#[cfg(unix)]
+fn parse_cli_args(args: &[String]) -> LaunchArgs {
+    let mut sources = Vec::new();
+    let mut destination = None;
+    let mut mode = "copy".to_string();
+    let mut auto_start = false;
+    let mut is_silent = false;
+    let mut conflict_policy = None;
+    let mut on_finish = None;
+
+    let mut idx = 1;
+    if args.len() > 1 && (args[1].eq_ignore_ascii_case("copy") || args[1].eq_ignore_ascii_case("move")) {
+        mode = args[1].to_lowercase();
+        auto_start = true;
+        idx = 2;
+    }
+    let mut chosen = false;
+    let mut list_files = Vec::new();
+    let mut positional = Vec::new();
+    let mut i = idx;
+    while i < args.len() {
+        let arg = clean_path_str(&args[i]);
+        if arg.is_empty() {
+            i += 1;
+            continue;
+        }
+        if arg == "--silent" || arg == "--background" {
+            is_silent = true;
+        } else if arg == "--chosen" {
+            // From `popup::chosen_args`: a job that an ending process passes on.
+            chosen = true;
+        } else if let Some(list) = arg.strip_prefix('*').filter(|_| chosen) {
+            positional.extend(deepnode_core::read_file_list(Path::new(list)));
+            if is_deepnode_temp_list(Path::new(list)) {
+                list_files.push(PathBuf::from(list));
+            }
+        } else if arg == "--mode" && i + 1 < args.len() {
+            mode = clean_path_str(&args[i + 1]);
+            i += 1;
+        } else if arg == "--target" && i + 1 < args.len() {
+            let target = clean_path_str(&args[i + 1]);
+            if !target.is_empty() {
+                destination = Some(target);
+            }
+            i += 1;
+        } else if arg == "--source" {
+            i += 1;
+            while i < args.len() && !args[i].starts_with("--") {
+                let cleaned = clean_path_str(&args[i]);
+                if !cleaned.is_empty() {
+                    sources.push(cleaned);
+                }
+                i += 1;
+            }
+            continue;
+        } else if arg == "--overwriteolder" {
+            conflict_policy = Some("older".to_string());
+        } else if arg == "--skipall" {
+            conflict_policy = Some("skip".to_string());
+        } else if arg == "--overwriteall" {
+            conflict_policy = Some("overwrite".to_string());
+        } else if arg == "--renameall" {
+            conflict_policy = Some("auto_rename".to_string());
+        } else if arg == "--close" {
+            on_finish = Some("close_app".to_string());
+        } else if arg == "--noclose" {
+            on_finish = Some("do_nothing".to_string());
+        } else if arg == "--shutdown" {
+            on_finish = Some("shutdown".to_string());
+        } else if !arg.starts_with("--") {
+            positional.push(arg);
+        }
+        i += 1;
+    }
+
+    // With a verb the last path is the destination, as on Windows.
+    if destination.is_none() && auto_start && !positional.is_empty() {
+        destination = positional.pop();
+    }
+    sources.extend(positional);
+
+    let destination = destination.map(|d| clean_path_str(&d)).filter(|d| !d.is_empty());
+    let sources: Vec<String> = sources.into_iter().map(|s| clean_path_str(&s)).filter(|s| !s.is_empty()).collect();
+    if destination.is_some() && !sources.is_empty() && (mode == "copy" || mode == "move") {
+        auto_start = true;
+    }
+
+    LaunchArgs {
+        sources,
+        destination,
+        mode,
+        is_popup: false,
+        is_silent,
+        auto_start,
+        conflict_policy,
+        on_finish,
+        popup_anchor: None,
+        chosen,
+        from_clipboard: false,
+        list_files,
+    }
+}
+
 pub async fn toggle_pause(transfer: &Transfer) {
     let mut now = transfer.state.lock().await;
     if !now.is_active() {
@@ -591,7 +755,7 @@ pub async fn remove_queued_files(transfer: &Transfer, ids: Vec<u64>) {
     now.stats.total_bytes = now.files.iter().map(|f| f.size).sum();
 }
 
-/// Opens Explorer with the file selected, or in the folder.
+/// Opens the file manager with the file selected, or in the folder.
 pub fn show_in_folder(path: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -618,9 +782,22 @@ pub fn show_in_folder(path: &str) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        let _ = path;
+        let clean = clean_path_str(path);
+        let target_path = validate_filesystem_path(&clean)?;
+        if !target_path.exists() {
+            return Err(format!("Dosya veya klasör bulunamadı: {:?}", target_path));
+        }
+        if !target_path.is_file() {
+            return open_folder(path);
+        }
+        // macOS reveals the file in Finder; elsewhere the folder opens, there is no selection.
+        #[cfg(target_os = "macos")]
+        let opened = std::process::Command::new("open").arg("-R").arg(&target_path).spawn();
+        #[cfg(not(target_os = "macos"))]
+        let opened = std::process::Command::new("xdg-open").arg(target_path.parent().unwrap_or(&target_path)).spawn();
+        opened.map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -646,10 +823,32 @@ pub fn open_folder(path: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        let _ = path;
+        let clean = clean_path_str(path);
+        let target_path = validate_filesystem_path(&clean)?;
+        if !target_path.exists() {
+            return Err(format!("Klasör bulunamadı: {:?}", target_path));
+        }
+        if !target_path.is_dir() {
+            return Err(format!("Belirtilen yol bir klasör değil: {:?}", target_path));
+        }
+        folder_opener().arg(&target_path).spawn().map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// The program that opens folders and addresses. No shell is involved, so a name with spaces or
+/// quotes stays one argument.
+#[cfg(unix)]
+fn folder_opener() -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new("xdg-open")
     }
 }
 
@@ -720,6 +919,7 @@ fn get_clipboard_hdrop_info() -> (Vec<String>, bool) {
 }
 
 /// What `web/settings.js` found in the browser storage of an older version.
+#[cfg(windows)]
 #[tauri::command]
 fn carry_over_settings(
     language: String,
@@ -735,7 +935,6 @@ fn carry_over_settings(
 /// The name changes with the protocol: a build that does not confirm requests is never asked.
 #[cfg(target_os = "windows")]
 const IPC_PIPE: &str = r"\\.\pipe\deepnode_copy_ipc_v2";
-#[cfg(target_os = "windows")]
 const IPC_CONFIRMED: u8 = b'1';
 
 /// True once the primary instance has confirmed that it takes care of the request.
@@ -766,7 +965,56 @@ fn try_send_args_to_existing_instance(args: &[String]) -> bool {
     answer.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(unix)]
+fn try_send_args_to_existing_instance(args: &[String]) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(socket_path()) else { return false };
+    let Ok(json) = serde_json::to_string(args) else { return false };
+    // A stuck primary must not block this process.
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut reply = [0u8; 1];
+    writeln!(stream, "{}", json).is_ok() && stream.read_exact(&mut reply).is_ok() && reply[0] == IPC_CONFIRMED
+}
+
+/// The socket that marks the primary instance, in the runtime dir or the data folder.
+#[cfg(unix)]
+fn socket_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("deepnode-copy.sock");
+        }
+    }
+    data_folder().join("deepnode-copy.sock")
+}
+
+#[cfg(unix)]
+static PRIMARY_SOCKET: std::sync::Mutex<Option<std::os::unix::net::UnixListener>> = std::sync::Mutex::new(None);
+/// The socket file is this process's own.
+#[cfg(unix)]
+static IS_PRIMARY: AtomicBool = AtomicBool::new(false);
+
+/// Binds the primary socket. One whose owner is gone is stale and may be replaced.
+#[cfg(unix)]
+fn bind_or_replace_stale(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    // One at a time: of two that find a stale socket, the second would remove the new one of the first.
+    let turn = std::fs::File::create(path.with_extension("lock"))?;
+    turn.lock()?;
+    match UnixListener::bind(path) {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AddrInUse
+                && UnixStream::connect(path).is_err()
+                && std::fs::remove_file(path).is_ok() =>
+        {
+            UnixListener::bind(path)
+        }
+        result => result,
+    }
+}
+
 fn handle_received_args(app: &AppHandle, state: &AppState) {
     if state.closing.load(Ordering::SeqCst) {
         log_engine("handle_received_args: app is closing, request deferred");
@@ -811,10 +1059,63 @@ fn carry_out(app: &AppHandle, state: &AppState, args: LaunchArgs) {
     }
 }
 
+/// Reads one request line: at most 4 MiB, with a deadline for every chunk.
+async fn read_request_line(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut chunk = [0u8; 4096];
+    let mut too_long = false;
+    loop {
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let newline = chunk[..n].iter().position(|&b| b == b'\n');
+        let take = newline.map(|i| i + 1).unwrap_or(n);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() > 4 * 1024 * 1024 {
+            too_long = true;
+            break;
+        }
+        if newline.is_some() {
+            break;
+        }
+    }
+    if too_long {
+        log_engine("IPC request rejected: payload exceeded 4 MiB");
+        return None;
+    }
+    std::str::from_utf8(&buf).ok().map(|text| text.trim().to_string())
+}
+
+/// Confirms a request to its sender and hands it to the main thread.
+async fn take_request(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    app: &AppHandle,
+    state: &AppState,
+    args: Vec<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let accepts = state.accepts_requests.lock().await;
+    if !*accepts {
+        return; // no confirmation: the sender becomes the next primary instance
+    }
+    state.received_args.lock().unwrap_or_else(|e| e.into_inner()).push(args);
+    let _ = stream.write_all(&[IPC_CONFIRMED]).await;
+    // The sender hangs up when it has read the answer; exiting earlier could lose it.
+    let mut chunk = [0u8; 4096];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut chunk)).await;
+    drop(accepts);
+    let (its_app, state) = (app.clone(), state.clone());
+    let _ = app.run_on_main_thread(move || handle_received_args(&its_app, &state));
+}
+
 #[cfg(target_os = "windows")]
 fn start_ipc_pipe_server(app: AppHandle, state: AppState) {
-    tauri::async_runtime::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    crate::platform::spawn(async move {
         use tokio::net::windows::named_pipe::ServerOptions;
 
         let mut first = true;
@@ -847,60 +1148,46 @@ fn start_ipc_pipe_server(app: AppHandle, state: AppState) {
                 _ => continue,
             };
 
-            // Bound the request so a local client cannot block the single-instance pipe or
-            // exhaust memory by connecting and streaming forever.
-            let mut buf: Vec<u8> = Vec::with_capacity(512);
-            let mut chunk = [0u8; 4096];
-            let mut too_long = false;
-            loop {
-                let n = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    server.read(&mut chunk),
-                )
-                .await
-                {
-                    Ok(Ok(n)) => n,
-                    _ => break,
-                };
-                if n == 0 {
-                    break;
-                }
-                let newline = chunk[..n].iter().position(|&b| b == b'\n');
-                let take = newline.map(|i| i + 1).unwrap_or(n);
-                buf.extend_from_slice(&chunk[..take]);
-                if buf.len() > 4 * 1024 * 1024 {
-                    too_long = true;
-                    break;
-                }
-                if newline.is_some() {
-                    break;
-                }
+            let Some(text) = read_request_line(&mut server).await else { continue };
+            if let Ok(forwarded_args) = serde_json::from_str::<Vec<String>>(&text) {
+                log_engine(&format!("IPC Named Pipe received arguments from secondary instance: {:?}", forwarded_args));
+                take_request(&mut server, &app, &state, forwarded_args).await;
             }
-            if too_long {
-                log_engine("IPC Named Pipe request rejected: payload exceeded 4 MiB");
-                continue;
+        }
+    });
+}
+
+#[cfg(unix)]
+fn start_ipc_socket_server(app: AppHandle, state: AppState) {
+    let Some(listener) = PRIMARY_SOCKET.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    crate::platform::spawn(async move {
+        let listener = match tokio::net::UnixListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(e) => {
+                log_engine(&format!("IPC socket server error: {:?}", e));
+                return;
             }
-            if let Ok(text) = std::str::from_utf8(&buf) {
-                if let Ok(forwarded_args) = serde_json::from_str::<Vec<String>>(text.trim()) {
-                    log_engine(&format!("IPC Named Pipe received arguments from secondary instance: {:?}", forwarded_args));
-                    let accepts = state.accepts_requests.lock().await;
-                    if !*accepts {
-                        continue; // no confirmation: the sender becomes the next primary instance
-                    }
-                    state.received_args.lock().unwrap_or_else(|e| e.into_inner()).push(forwarded_args);
-                    let _ = server.write_all(&[IPC_CONFIRMED]).await;
-                    // The sender hangs up when it has read the answer; exiting earlier could lose it.
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), server.read(&mut chunk)).await;
-                    drop(accepts);
-                    let (app_clone, state_clone) = (app.clone(), state.clone());
-                    let _ = app.run_on_main_thread(move || handle_received_args(&app_clone, &state_clone));
+        };
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    log_engine(&format!("IPC socket accept error: {:?}", e));
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
                 }
+            };
+            let Some(text) = read_request_line(&mut stream).await else { continue };
+            if let Ok(forwarded_args) = serde_json::from_str::<Vec<String>>(&text) {
+                log_engine(&format!("IPC socket received arguments from secondary instance: {:?}", forwarded_args));
+                take_request(&mut stream, &app, &state, forwarded_args).await;
             }
         }
     });
 }
 
 /// Handle of the mutex that marks this process as the primary instance.
+#[cfg(windows)]
 static PRIMARY_MUTEX_HANDLE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 /// Closes the app at the user's wish, whatever is still running or queued.
@@ -962,8 +1249,15 @@ pub async fn finish_closing(app: AppHandle, state: AppState) {
     }
 
     flush_telemetry();
+    // Give up the single-instance role first, or the new process would report back to us.
+    #[cfg(unix)]
+    {
+        if IS_PRIMARY.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(socket_path());
+        }
+    }
     if !deferred.is_empty() {
-        // Give up the single-instance role first, or the new process would report back to us.
+        #[cfg(windows)]
         if let Some(handle) = PRIMARY_MUTEX_HANDLE.get() {
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
@@ -1025,6 +1319,7 @@ fn flush_telemetry() {
     }
 }
 
+#[cfg(windows)]
 fn run_reg(args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -1043,16 +1338,19 @@ fn run_reg(args: &[&str]) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
 fn get_context_menu_exe_path() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("Yürütülebilir dosya yolu alınamadı: {}", e))
 }
 
 /// Whether Explorer's context menu has our entries.
+#[cfg(windows)]
 pub fn is_shell_context_menu_registered() -> bool {
     run_reg(&["query", "HKCU\\Software\\Classes\\*\\shell\\DeepNodeCopy"]).is_ok()
 }
 
 /// Takes a few seconds. Returns what to tell the user.
+#[cfg(windows)]
 pub fn register_shell_context_menu(lang: &str) -> Result<String, String> {
     let exe = get_context_menu_exe_path()?;
     let exe_str = exe.to_string_lossy().to_string();
@@ -1179,6 +1477,7 @@ pub fn register_shell_context_menu(lang: &str) -> Result<String, String> {
 }
 
 /// Takes a few seconds. Returns what to tell the user.
+#[cfg(windows)]
 pub fn unregister_shell_context_menu(lang: &str) -> String {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -1597,16 +1896,22 @@ async fn follow_transfer(
 }
 
 fn path_is_same_or_within(path: &Path, root: &Path) -> bool {
+    // Windows paths differ in case and separator; unix paths are exact.
+    #[cfg(windows)]
     let normalize = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    #[cfg(unix)]
+    let normalize = |p: &Path| p.to_string_lossy().into_owned();
     let path_n = normalize(path);
     let root_n = normalize(root);
-    let root_n = root_n.trim_end_matches('\\');
-    path_n == root_n || path_n.starts_with(&format!("{}\\", root_n))
+    let separator = if cfg!(windows) { '\\' } else { '/' };
+    let root_n = root_n.trim_end_matches(separator);
+    path_n == root_n || path_n.starts_with(&format!("{}{}", root_n, separator))
 }
 
 /// Tauri ships resources under `_up_\bin`, but a sparse package needs the manifest, assets,
 /// COM DLL and executable in one external location. Copy the bundle next to the exe when
 /// possible, otherwise report the manifest's own directory.
+#[cfg(windows)]
 fn prepare_sparse_layout(manifest: &Path, exe_dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let manifest_dir = manifest.parent().unwrap_or(exe_dir);
     if manifest_dir == exe_dir {
@@ -1643,6 +1948,7 @@ fn prepare_sparse_layout(manifest: &Path, exe_dir: &Path) -> (std::path::PathBuf
     (dest_manifest, exe_dir.to_path_buf())
 }
 
+#[cfg(windows)]
 fn import_trusted_shell_certificate(cer_path: &Path) {
     if !cer_path.exists() {
         return;
@@ -1663,6 +1969,7 @@ fn import_trusted_shell_certificate(cer_path: &Path) {
 
 /// Registers the signed sparse MSIX so the Windows 11 top-level context menu works without
 /// developer mode. Migrates away from packages signed by an older publisher if needed.
+#[cfg(windows)]
 fn register_signed_sparse_package(msix: &Path, external_dir: &Path, cer_path: &Path) -> bool {
     use std::os::windows::process::CommandExt;
     import_trusted_shell_certificate(cer_path);
@@ -1888,7 +2195,7 @@ pub async fn answer_conflict(transfer: &Transfer, action: String, apply_to_all: 
     }
 }
 
-/// Opens a web or mail address in the program Windows has for it.
+/// Opens a web or mail address in the program the system has for it.
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     let lower = trimmed.to_lowercase();
@@ -1921,8 +2228,9 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
+        folder_opener().arg(trimmed).spawn().map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -1947,26 +2255,37 @@ pub fn set_download_state(download: Download) {
 }
 
 pub fn is_portable_app() -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if parent.join("uninstall.exe").exists()
-                || parent.join("Uninstall DeepNode Copy.exe").exists()
-            {
-                return false;
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                if parent.join("uninstall.exe").exists()
+                    || parent.join("Uninstall DeepNode Copy.exe").exists()
+                {
+                    return false;
+                }
             }
+            let s = exe.to_string_lossy().to_lowercase();
+            !(s.contains("program files")
+                || s.contains("appdata\\local\\programs")
+                || s.contains("appdata\\local\\deepnode copy"))
+        } else {
+            true
         }
-        let s = exe.to_string_lossy().to_lowercase();
-        !(s.contains("program files")
-            || s.contains("appdata\\local\\programs")
-            || s.contains("appdata\\local\\deepnode copy"))
-    } else {
-        true
+    }
+    // There is no installer layout to tell apart here.
+    #[cfg(unix)]
+    {
+        false
     }
 }
 
+#[cfg(windows)]
 static UPDATE_INSTALLER_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
 static IS_DOWNLOADING_UPDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(windows)]
 fn validate_update_url(url_str: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url_str).map_err(|e| format!("Geçersiz URL: {}", e))?;
     if parsed.scheme() != "https" {
@@ -1990,6 +2309,7 @@ fn validate_update_url(url_str: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
+#[cfg(windows)]
 fn verify_installer_authenticode(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -2116,10 +2436,11 @@ pub fn compare_semver(v1: &str, v2: &str) -> i32 {
 
 /// Version of an update that was downloaded in the background and waits to be applied.
 pub fn staged_update() -> Option<String> {
-    let app_dir = std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("DeepNodeCopy"))
-        .ok()?;
-    let update_dir = app_dir.join("updates");
+    #[cfg(windows)]
+    if std::env::var_os("APPDATA").is_none() {
+        return None;
+    }
+    let update_dir = data_folder().join("updates");
     let json_path = update_dir.join("pending_update.json");
     if !json_path.exists() {
         return None;
@@ -2378,6 +2699,7 @@ fn apply_pending_update_at_startup() {
     }
 }
 
+#[cfg(windows)]
 async fn run_silent_update_check_cycle(state: &AppState) {
     let mut wait_count = 0;
     while state.is_busy() && wait_count < 60 {
@@ -2576,6 +2898,7 @@ async fn run_silent_update_check_cycle(state: &AppState) {
 
 }
 
+#[cfg(windows)]
 async fn run_silent_update_background_service(state: AppState) {
     // Initial wait before first background check
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
@@ -2589,6 +2912,7 @@ async fn run_silent_update_background_service(state: AppState) {
 }
 
 /// Downloads an update; `download_state` tells how it goes.
+#[cfg(windows)]
 pub async fn start_update_download(url: String) -> Result<(), String> {
     let parsed_url = validate_update_url(&url)?;
 
@@ -2616,7 +2940,7 @@ pub async fn start_update_download(url: String) -> Result<(), String> {
             e.to_string()
         })?;
 
-    tauri::async_runtime::spawn(async move {
+    crate::platform::spawn(async move {
         struct DownloadGuard;
         impl Drop for DownloadGuard {
             fn drop(&mut self) {
@@ -2702,11 +3026,13 @@ pub async fn start_update_download(url: String) -> Result<(), String> {
 }
 
 /// The update the user downloaded is being installed; one that came in the background is not needed.
+#[cfg(windows)]
 static INSTALLER_STARTED: AtomicBool = AtomicBool::new(false);
 /// The user asked for the update that waits for the app to close, and expects the app to come back.
 pub static REOPEN_AFTER_UPDATE: AtomicBool = AtomicBool::new(false);
 
 /// Starts the installer that was downloaded. The app has to end then, see `jobs::install_update`.
+#[cfg(windows)]
 pub fn install_app_update() -> Result<(), String> {
     let path = {
         let lock = UPDATE_INSTALLER_PATH.lock().map_err(|e| e.to_string())?;
@@ -2728,133 +3054,125 @@ pub fn install_app_update() -> Result<(), String> {
     // Verify Authenticode digital signature and publisher integrity before execution
     verify_installer_authenticode(&path)?;
 
-    #[cfg(target_os = "windows")]
-    {
-        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let path_str = path.to_string_lossy().to_string();
-        let cur_exe_str = current_exe.to_string_lossy().to_string();
-        let is_setup = path_str.to_lowercase().contains("setup");
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path_str = path.to_string_lossy().to_string();
+    let cur_exe_str = current_exe.to_string_lossy().to_string();
+    let is_setup = path_str.to_lowercase().contains("setup");
 
-        log_engine(&format!(
-            "install_app_update: installer='{}', current_exe='{}', is_setup={}",
-            path_str, cur_exe_str, is_setup
-        ));
+    log_engine(&format!(
+        "install_app_update: installer='{}', current_exe='{}', is_setup={}",
+        path_str, cur_exe_str, is_setup
+    ));
 
-        if is_setup {
-            let needs_elevation = cur_exe_str.to_lowercase().contains("program files");
+    if is_setup {
+        let needs_elevation = cur_exe_str.to_lowercase().contains("program files");
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let path_wide: Vec<u16> = OsStr::new(&path_str).encode_wide().chain(std::iter::once(0)).collect();
+        let verb = if needs_elevation {
+            windows::core::w!("runas")
+        } else {
+            windows::core::w!("open")
+        };
+
+        unsafe {
+            let res = windows::Win32::UI::Shell::ShellExecuteW(
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                verb,
+                windows::core::PCWSTR(path_wide.as_ptr()),
+                // Without its pages; `/R` opens the new version when it is done.
+                windows::core::w!("/S /R"),
+                windows::core::PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            );
+            if res.0 as usize <= 32 {
+                return Err(format!("Kurulum başlatılamadı: ShellExecuteW {}", res.0 as usize));
+            }
+        }
+    } else {
+        // Portable standalone executable:
+        // On Windows NTFS, a running executable file can be renamed while open.
+        // Once renamed to .exe.old, the original path is vacant and can be replaced immediately.
+        let cur_clean_str = if cur_exe_str.starts_with(r"\\?\") {
+            cur_exe_str.trim_start_matches(r"\\?\").to_string()
+        } else {
+            cur_exe_str.clone()
+        };
+        let current_clean_path = PathBuf::from(&cur_clean_str);
+        let old_exe = current_clean_path.with_extension("exe.old");
+
+        if old_exe.exists() {
+            let _ = std::fs::remove_file(&old_exe);
+        }
+
+        let mut swap_done = false;
+        if let Ok(()) = std::fs::rename(&current_clean_path, &old_exe) {
+            if let Ok(_) = std::fs::copy(&path, &current_clean_path) {
+                swap_done = true;
+                log_engine(&format!(
+                    "In-process portable swap succeeded: '{}' replaced with '{}'",
+                    cur_clean_str, path_str
+                ));
+            } else {
+                // Rollback rename if copy failed
+                let _ = std::fs::rename(&old_exe, &current_clean_path);
+            }
+        }
+
+        if swap_done {
+            // Launch the updated current_exe via ShellExecuteW
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
-            let path_wide: Vec<u16> = OsStr::new(&path_str).encode_wide().chain(std::iter::once(0)).collect();
-            let verb = if needs_elevation {
-                windows::core::w!("runas")
-            } else {
-                windows::core::w!("open")
-            };
+            let cur_wide: Vec<u16> = OsStr::new(&cur_clean_str)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
 
             unsafe {
                 let res = windows::Win32::UI::Shell::ShellExecuteW(
                     windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                    verb,
-                    windows::core::PCWSTR(path_wide.as_ptr()),
-                    // Without its pages; `/R` opens the new version when it is done.
-                    windows::core::w!("/S /R"),
+                    windows::core::w!("open"),
+                    windows::core::PCWSTR(cur_wide.as_ptr()),
+                    windows::core::PCWSTR::null(),
                     windows::core::PCWSTR::null(),
                     windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
                 );
                 if res.0 as usize <= 32 {
-                    return Err(format!("Kurulum başlatılamadı: ShellExecuteW {}", res.0 as usize));
+                    let _ = std::process::Command::new(&current_clean_path).spawn();
                 }
             }
         } else {
-            // Portable standalone executable:
-            // On Windows NTFS, a running executable file can be renamed while open.
-            // Once renamed to .exe.old, the original path is vacant and can be replaced immediately.
-            let cur_clean_str = if cur_exe_str.starts_with(r"\\?\") {
-                cur_exe_str.trim_start_matches(r"\\?\").to_string()
-            } else {
-                cur_exe_str.clone()
-            };
-            let current_clean_path = PathBuf::from(&cur_clean_str);
-            let old_exe = current_clean_path.with_extension("exe.old");
+            // Fallback if direct rename failed (e.g. read-only folder):
+            // Create a temporary batch file to wait, copy, and relaunch without cmd /C quote mangling
+            let bat_path = std::env::temp_dir().join("DeepNodeUpdate").join("apply_update.bat");
+            let bat_content = format!(
+                "@echo off\r\ntimeout /t 1 /nobreak >nul\r\n:retry\r\ncopy /y \"{}\" \"{}\" >nul 2>&1\r\nif errorlevel 1 (\r\n    timeout /t 1 /nobreak >nul\r\n    goto retry\r\n)\r\nstart \"\" \"{}\"\r\n(goto) 2>nul & del \"%~f0\"\r\n",
+                path_str, cur_clean_str, cur_clean_str
+            );
+            let _ = std::fs::write(&bat_path, bat_content);
 
-            if old_exe.exists() {
-                let _ = std::fs::remove_file(&old_exe);
-            }
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            let bat_wide: Vec<u16> = OsStr::new(&bat_path.to_string_lossy().to_string())
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
 
-            let mut swap_done = false;
-            if let Ok(()) = std::fs::rename(&current_clean_path, &old_exe) {
-                if let Ok(_) = std::fs::copy(&path, &current_clean_path) {
-                    swap_done = true;
-                    log_engine(&format!(
-                        "In-process portable swap succeeded: '{}' replaced with '{}'",
-                        cur_clean_str, path_str
-                    ));
-                } else {
-                    // Rollback rename if copy failed
-                    let _ = std::fs::rename(&old_exe, &current_clean_path);
-                }
-            }
-
-            if swap_done {
-                // Launch the updated current_exe via ShellExecuteW
-                use std::ffi::OsStr;
-                use std::os::windows::ffi::OsStrExt;
-                let cur_wide: Vec<u16> = OsStr::new(&cur_clean_str)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-
-                unsafe {
-                    let res = windows::Win32::UI::Shell::ShellExecuteW(
-                        windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                        windows::core::w!("open"),
-                        windows::core::PCWSTR(cur_wide.as_ptr()),
-                        windows::core::PCWSTR::null(),
-                        windows::core::PCWSTR::null(),
-                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                    );
-                    if res.0 as usize <= 32 {
-                        let _ = std::process::Command::new(&current_clean_path).spawn();
-                    }
-                }
-            } else {
-                // Fallback if direct rename failed (e.g. read-only folder):
-                // Create a temporary batch file to wait, copy, and relaunch without cmd /C quote mangling
-                let bat_path = std::env::temp_dir().join("DeepNodeUpdate").join("apply_update.bat");
-                let bat_content = format!(
-                    "@echo off\r\ntimeout /t 1 /nobreak >nul\r\n:retry\r\ncopy /y \"{}\" \"{}\" >nul 2>&1\r\nif errorlevel 1 (\r\n    timeout /t 1 /nobreak >nul\r\n    goto retry\r\n)\r\nstart \"\" \"{}\"\r\n(goto) 2>nul & del \"%~f0\"\r\n",
-                    path_str, cur_clean_str, cur_clean_str
+            unsafe {
+                windows::Win32::UI::Shell::ShellExecuteW(
+                    windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                    windows::core::w!("open"),
+                    windows::core::PCWSTR(bat_wide.as_ptr()),
+                    windows::core::PCWSTR::null(),
+                    windows::core::PCWSTR::null(),
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
                 );
-                let _ = std::fs::write(&bat_path, bat_content);
-
-                use std::ffi::OsStr;
-                use std::os::windows::ffi::OsStrExt;
-                let bat_wide: Vec<u16> = OsStr::new(&bat_path.to_string_lossy().to_string())
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-
-                unsafe {
-                    windows::Win32::UI::Shell::ShellExecuteW(
-                        windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                        windows::core::w!("open"),
-                        windows::core::PCWSTR(bat_wide.as_ptr()),
-                        windows::core::PCWSTR::null(),
-                        windows::core::PCWSTR::null(),
-                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                    );
-                }
             }
         }
-
-        INSTALLER_STARTED.store(true, Ordering::SeqCst);
-        Ok(())
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(())
-    }
+    INSTALLER_STARTED.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 const NO_HISTORY: &str = "Geçmiş şu anda açılamıyor";
@@ -3135,6 +3453,7 @@ fn remove_legacy_autostart() {
 }
 
 /// Where a paste without a target folder goes.
+#[cfg(windows)]
 fn desktop_folder() -> String {
     std::env::var("USERPROFILE")
         .map(|p| PathBuf::from(p).join("Desktop").to_string_lossy().to_string())
@@ -3143,8 +3462,12 @@ fn desktop_folder() -> String {
 
 fn main() {
     taskbar::identify();
+    #[cfg(windows)]
     let raw_args: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    let raw_args = absolute_args(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect());
     let mut launch_args = parse_cli_args(&raw_args);
+    #[cfg(windows)]
     if launch_args.is_popup && !launch_args.sources.is_empty() {
         // Ahead of everything else: this process only shows the choice window.
         launch_args.consume_list_files();
@@ -3165,9 +3488,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     remove_legacy_autostart();
 
-    let app_dir = std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("DeepNodeCopy"))
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let app_dir = data_folder();
     let _ = std::fs::create_dir_all(&app_dir);
 
     // Initialize Sentry with official project DSN or SENTRY_DSN environment variable
@@ -3259,7 +3580,70 @@ fn check_single_instance(raw_args: &[String]) -> bool {
     }
 }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(unix)]
+    fn check_single_instance(raw_args: &[String]) -> bool {
+        // Losing the user's copy/move is worse than a second window: if the primary instance does
+        // not confirm in time, this one continues on its own.
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut attempt = 0;
+        loop {
+            let path = socket_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                // The fallback socket lives in the data folder; keep it as private as the runtime dir.
+                if parent == data_folder() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            match bind_or_replace_stale(&path) {
+                // This is the primary instance: keep the socket for the life of the process.
+                Ok(listener) => {
+                    let _ = listener.set_nonblocking(true);
+                    log_engine(&format!(
+                        "Primary instance socket bound successfully (PID: {}, path={:?})",
+                        std::process::id(),
+                        path
+                    ));
+                    *PRIMARY_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+                    IS_PRIMARY.store(true, Ordering::SeqCst);
+                    return true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) => {
+                    log_engine(&format!("Primary instance socket warning: {:?}", e));
+                    return true;
+                }
+            }
+
+            attempt += 1;
+            if attempt == 1 {
+                log_engine(&format!(
+                    "Secondary instance detected (PID: {}). Forwarding args to primary instance via socket...",
+                    std::process::id()
+                ));
+            }
+            if try_send_args_to_existing_instance(raw_args) {
+                log_engine(&format!(
+                    "Arguments successfully forwarded on attempt {}. Exiting secondary process (PID: {}).",
+                    attempt,
+                    std::process::id()
+                ));
+                return false;
+            }
+            if std::time::Instant::now() >= give_up {
+                log_engine(&format!(
+                    "WARNING: Failed to forward arguments to primary instance after {} attempts. Starting standalone instance instead (PID: {}).",
+                    attempt,
+                    std::process::id()
+                ));
+                return true;
+            }
+            // The primary instance is still starting or just closing: then this one may take its place.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     if !check_single_instance(&raw_args) {
         return;
     }
@@ -3335,44 +3719,66 @@ fn check_single_instance(raw_args: &[String]) -> bool {
     ));
     let state = AppState::new(db_instance);
 
-    log_engine("Database opened. Initializing tauri::Builder...");
+    #[cfg(windows)]
+    {
+        log_engine("Database opened. Initializing tauri::Builder...");
 
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tauri::Builder::default()
-            .setup(move |app| {
-                log_engine("tauri setup hook entered!");
-                let taskbar_state = state.clone();
-                std::thread::spawn(move || taskbar::run(taskbar_state));
-                if launch_args.is_silent {
-                    log_engine("Application started in silent background mode, without a window.");
-                } else {
-                    carry_out(app.handle(), &state, launch_args);
-                }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tauri::Builder::default()
+                .setup(move |app| {
+                    log_engine("tauri setup hook entered!");
+                    let taskbar_state = state.clone();
+                    std::thread::spawn(move || taskbar::run(taskbar_state));
+                    if launch_args.is_silent {
+                        log_engine("Application started in silent background mode, without a window.");
+                    } else {
+                        carry_out(app.handle(), &state, launch_args);
+                    }
 
-                tauri::async_runtime::spawn(run_silent_update_background_service(state.clone()));
+                    tauri::async_runtime::spawn(run_silent_update_background_service(state.clone()));
 
-                #[cfg(target_os = "windows")]
-                start_ipc_pipe_server(app.handle().clone(), state.clone());
+                    #[cfg(target_os = "windows")]
+                    start_ipc_pipe_server(app.handle().clone(), state.clone());
 
-                Ok(())
-            })
-            .invoke_handler(tauri::generate_handler![carry_over_settings])
-            .build(tauri::generate_context!())
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
-            .run(|_app_handle, event| {
-                if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
-                    // The page with the settings of an older version was closed again. The app
-                    // itself ends through `finish_closing`.
-                    api.prevent_exit();
-                }
-            });
-        Ok::<(), Box<dyn std::error::Error>>(())
-    }));
+                    Ok(())
+                })
+                .invoke_handler(tauri::generate_handler![carry_over_settings])
+                .build(tauri::generate_context!())
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+                .run(|_app_handle, event| {
+                    if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                        // The page with the settings of an older version was closed again. The app
+                        // itself ends through `finish_closing`.
+                        api.prevent_exit();
+                    }
+                });
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }));
 
-    match res {
-        Ok(Ok(_)) => log_engine("Tauri application exited cleanly"),
-        Ok(Err(e)) => log_engine(&format!("Tauri application run error: {:?}", e)),
-        Err(panic) => log_engine(&format!("Tauri application panicked in run: {:?}", panic)),
+        match res {
+            Ok(Ok(_)) => log_engine("Tauri application exited cleanly"),
+            Ok(Err(e)) => log_engine(&format!("Tauri application run error: {:?}", e)),
+            Err(panic) => log_engine(&format!("Tauri application panicked in run: {:?}", panic)),
+        }
+    }
+    #[cfg(unix)]
+    {
+        log_engine("Database opened. Starting the Slint event loop on the main thread.");
+        let app = AppHandle;
+        let taskbar_state = state.clone();
+        std::thread::spawn(move || taskbar::run(taskbar_state));
+        if launch_args.is_silent {
+            log_engine("Application started in silent background mode, without a window.");
+        } else {
+            carry_out(&app, &state, launch_args);
+        }
+        start_ipc_socket_server(app.clone(), state.clone());
+        // Requests that arrive before the loop runs cannot wake it: it looks for them itself.
+        let (its_app, its_state) = (app.clone(), state.clone());
+        ui_thread::run(&app, &state, move |_| handle_received_args(&its_app, &its_state));
+        // macOS allows windows only on the main thread, so the loop runs here instead of in a
+        // thread of its own. The program ends through `finish_closing`, as on Windows.
+        ui_thread::run_on_main(app, state);
     }
 }
 
@@ -3399,6 +3805,7 @@ mod cli_args_tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
+    #[cfg(windows)]
     #[test]
     fn list_file_and_destination_stay_separate() {
         let list = std::env::temp_dir().join(format!("deepnode_list_{}.tmp", uuid::Uuid::new_v4()));
@@ -3416,6 +3823,7 @@ mod cli_args_tests {
         assert!(!list.exists(), "the temporary list file must be consumed");
     }
 
+    #[cfg(windows)]
     #[test]
     fn answered_job_reaches_the_main_app_unchanged() {
         let sources = vec![r"D:\Belgelerim\yıllık rapor.txt".to_string(), r"E:\资料\-a b.bin".to_string()];
@@ -3433,6 +3841,7 @@ mod cli_args_tests {
         assert!(!Path::new(line.iter().find_map(|a| a.strip_prefix('*')).unwrap()).exists());
     }
 
+    #[cfg(windows)]
     #[test]
     fn consecutive_existing_sources_stay_separate() {
         let dir = std::env::temp_dir().join(format!("deepnode_src_{}", uuid::Uuid::new_v4()));
@@ -3461,6 +3870,7 @@ mod cli_args_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn split_path_with_spaces_is_recombined() {
         let dir = std::env::temp_dir().join(format!("deepnode_split_{}", uuid::Uuid::new_v4()));
@@ -3479,6 +3889,7 @@ mod cli_args_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn exclusion_matches_same_path_child_and_case() {
         use std::path::Path;
@@ -3491,5 +3902,165 @@ mod cli_args_tests {
         // A sibling that shares only a name prefix must not be excluded.
         assert!(!path_is_same_or_within(Path::new(r"C:\Database\file.txt"), Path::new(r"C:\Data")));
         assert!(!path_is_same_or_within(Path::new(r"D:\Data\file.txt"), Path::new(r"C:\Data")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_verb_starts_the_transfer_at_once() {
+        let parsed = parse_cli_args(&args(&["deepnode-gui", "copy", "/home/me/a.txt", "/home/me/b.txt", "/home/me/Backup"]));
+        assert!(parsed.auto_start && !parsed.is_popup);
+        assert_eq!(parsed.mode, "copy");
+        assert_eq!(parsed.sources, vec!["/home/me/a.txt", "/home/me/b.txt"]);
+        assert_eq!(parsed.destination.as_deref(), Some("/home/me/Backup"));
+
+        let parsed = parse_cli_args(&args(&["deepnode-gui", "MOVE", "/home/me/a.txt", "/home/me/Backup"]));
+        assert!(parsed.auto_start);
+        assert_eq!(parsed.mode, "move");
+        assert_eq!(parsed.sources, vec!["/home/me/a.txt"]);
+        assert_eq!(parsed.destination.as_deref(), Some("/home/me/Backup"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_passed_on_keeps_its_way_of_working() {
+        let sources = vec!["/home/me/ a ".to_string(), "/home/me/b".to_string()];
+        let mut line = args(&["deepnode-gui"]);
+        line.extend(popup::chosen_args(&sources, "/home/me/Backup", "move", None).unwrap());
+        let mut parsed = parse_cli_args(&absolute_args(line));
+        parsed.consume_list_files();
+        assert!(parsed.chosen);
+        assert_eq!((parsed.mode.as_str(), parsed.destination.as_deref()), ("move", Some("/home/me/Backup")));
+        assert_eq!(parsed.sources, sources);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_say_where_they_start() {
+        let here = std::env::current_dir().unwrap();
+        let line = absolute_args(args(&["deepnode-gui", "copy", "a b", "--mode", "move", "/x", "Backup"]));
+        let at = |name: &str| here.join(name).to_string_lossy().into_owned();
+        assert_eq!(line, ["deepnode-gui", "copy", &at("a b"), "--mode", "move", "/x", &at("Backup")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_only_go_on_the_list() {
+        let parsed = parse_cli_args(&args(&["deepnode-gui", "/home/me/a.txt", "/home/me/b.txt"]));
+        assert!(!parsed.auto_start);
+        assert_eq!(parsed.sources, vec!["/home/me/a.txt", "/home/me/b.txt"]);
+        assert_eq!(parsed.destination, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slash_is_a_path_and_options_start_with_dashes() {
+        let parsed = parse_cli_args(&args(&["deepnode-gui", "/home/me/a.txt", "--silent", "--target", "/home/me/Backup"]));
+        assert!(parsed.is_silent);
+        assert_eq!(parsed.sources, vec!["/home/me/a.txt"]);
+        assert_eq!(parsed.destination.as_deref(), Some("/home/me/Backup"));
+        assert!(parsed.auto_start);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusion_matches_the_same_path_and_children() {
+        use std::path::Path;
+
+        assert!(path_is_same_or_within(Path::new("/home/me/Data/file.txt"), Path::new("/home/me/Data/file.txt")));
+        assert!(path_is_same_or_within(Path::new("/home/me/Data/Folder/file.txt"), Path::new("/home/me/Data")));
+        assert!(path_is_same_or_within(Path::new("/home/me/Data/Folder/file.txt"), Path::new("/home/me/Data/")));
+        // Case is part of the name here.
+        assert!(!path_is_same_or_within(Path::new("/home/me/data/file.txt"), Path::new("/home/me/Data")));
+        // A sibling that shares only a name prefix must not be excluded.
+        assert!(!path_is_same_or_within(Path::new("/home/me/Database/file.txt"), Path::new("/home/me/Data")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_folder_is_where_the_system_keeps_data() {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            assert_eq!(data_folder(), PathBuf::from(home).join("Library/Application Support/DeepNode Copy"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let dir = std::env::temp_dir().join(format!("deepnode_data_{}", uuid::Uuid::new_v4()));
+            let before = std::env::var("XDG_DATA_HOME").ok();
+            std::env::set_var("XDG_DATA_HOME", &dir);
+            assert_eq!(data_folder(), dir.join("deepnode-copy"));
+            match before {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            assert_eq!(data_folder(), PathBuf::from(home).join(".local/share/deepnode-copy"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_start_passes_its_arguments_on() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("deepnode_sock_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = std::env::var("XDG_RUNTIME_DIR").ok();
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let path = socket_path();
+        assert_eq!(path, dir.join("deepnode-copy.sock"));
+
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let raw = args(&["deepnode-gui", "copy", "/home/me/a.txt", "/home/me/Backup"]);
+        let expected = raw.clone();
+        let sender = std::thread::spawn(move || try_send_args_to_existing_instance(&raw));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(accepted) => break accepted,
+                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => panic!("no connection arrived: {e}"),
+            }
+        };
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&mut stream).read_line(&mut line).unwrap();
+        let received: Vec<String> = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(received, expected);
+        stream.write_all(&[IPC_CONFIRMED]).unwrap();
+        assert!(sender.join().unwrap());
+
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        match before {
+            Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_socket_is_replaced() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = std::env::temp_dir().join(format!("deepnode_stale_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deepnode-copy.sock");
+        let old = UnixListener::bind(&path).unwrap();
+        drop(old); // the file stays behind, but its owner is gone
+        assert!(path.exists());
+        assert!(UnixStream::connect(&path).is_err());
+
+        let new = bind_or_replace_stale(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        // A socket with a living owner stays.
+        assert!(bind_or_replace_stale(&path).is_err());
+        drop(new);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

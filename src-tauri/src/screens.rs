@@ -1,12 +1,17 @@
 //! Which window the user sees: the small one that follows a transfer, or the detailed one.
 
 use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager, WebviewWindowBuilder};
+#[cfg(windows)]
+use tauri::{Manager, WebviewWindowBuilder};
 
+use crate::platform::AppHandle;
 use crate::settings::{self, TransferSettings};
-use crate::{copy_window, details, log_engine, texts, ui_thread, AppState};
+#[cfg(windows)]
+use crate::log_engine;
+use crate::{copy_window, details, texts, ui_thread, AppState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Screen {
@@ -74,6 +79,7 @@ pub async fn transfer_settings(app: &AppHandle, state: &AppState) -> TransferSet
 
 /// Versions up to 0.3.7 kept the settings in the browser storage of their web page. The first time
 /// after an update from there, a page that reads it is opened once, unseen; see `web/settings.js`.
+#[cfg(windows)]
 pub async fn carry_over_old_settings(app: &AppHandle, state: &AppState) {
     const PAGE: &str = "main";
     let _one_at_a_time = state.carrying_over.lock().await;
@@ -100,3 +106,7 @@ pub async fn carry_over_old_settings(app: &AppHandle, state: &AppState) {
         }
     });
 }
+
+/// There was no web page on unix, so there is nothing to carry over.
+#[cfg(unix)]
+pub async fn carry_over_old_settings(_app: &AppHandle, _state: &AppState) {}

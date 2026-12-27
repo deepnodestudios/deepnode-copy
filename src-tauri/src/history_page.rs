@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use deepnode_db::{FileRecord, SessionRecord};
 use slint::{ModelRc, Timer, TimerMode};
-use tauri::async_runtime::spawn;
-use windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
+use crate::platform::spawn;
+use crate::popup::MessageKind;
 
 use crate::copy_window::{format_bytes, format_date};
 use crate::desk::last_part;
@@ -311,18 +311,22 @@ impl HistoryPage {
         };
         let extension = if format == "checksum" { "xxh3" } else { &format }.to_string();
         let name = format!("DeepNodeCopy_History_{}.{extension}", id.get(..8).unwrap_or(&id));
-        let (owner, state) = (details.hwnd().map(|hwnd| hwnd.0 as isize), details.state.clone());
+        #[cfg(windows)]
+        let owner = details.hwnd().map(|hwnd| hwnd.0 as isize);
+        #[cfg(unix)]
+        let owner: Option<isize> = None;
+        let state = details.state.clone();
         let language = details.code();
         std::thread::spawn(move || {
             let saved = dialog::save_file(owner, &name, &extension).and_then(|path| {
                 let Some(path) = path else { return Ok(()) };
-                let report = tauri::async_runtime::block_on(crate::export_history_session(&state, session, format, language))?;
+                let report = crate::platform::block_on(crate::export_history_session(&state, session, format, language))?;
                 std::fs::write(path, report).map_err(|e| e.to_string())
             });
             if let Err(e) = saved {
                 details::post(move |details| {
                     let text = details.text("Rapor dışa aktarma hatası", "Export error");
-                    details.message(&format!("{text}: {e}"), MB_ICONERROR);
+                    details.message(&format!("{text}: {e}"), MessageKind::Error);
                 });
             }
         });

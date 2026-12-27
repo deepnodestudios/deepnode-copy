@@ -96,6 +96,8 @@ export component SettingsPage inherits Rectangle {
     in property <bool> menu-registered;
     /// The registration runs, which takes a few seconds.
     in property <bool> menu-busy;
+    /// The context menu and the paste choice exist only on Windows.
+    in property <bool> windows-group: true;
 
     in property <AboutTexts> about-texts;
     in property <UpdateStep> update-step;
@@ -203,7 +205,7 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
             }
-            Group {
+            if root.windows-group: Group {
                 title: "Windows";
                 Setting {
                     title: Say.t("Sağ tık menüsü", "Context menu");
