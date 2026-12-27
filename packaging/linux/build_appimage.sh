@@ -169,11 +169,23 @@ fi
 install -Dm0644 "$TOP_ICON" "$APPDIR/deepnode-copy.png"
 ln -s "deepnode-copy.png" "$APPDIR/.DirIcon"
 
+# The window library loads these by name, and not every system has them.
+mkdir -p "$APPDIR/usr/lib"
+for library in libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+  found="$(ldconfig -p | awk -v name="$library" '$1 == name { print $NF; exit }')"
+  if [[ -z "$found" ]]; then
+    printf 'Error: %s is not installed on this computer.\n' "$library" >&2
+    exit 1
+  fi
+  install -m0644 "$(readlink -f -- "$found")" "$APPDIR/usr/lib/$library"
+done
+
 # AppRun passes all arguments straight through without shell word-splitting.
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/usr/bin/deepnode-copy" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
