@@ -165,26 +165,44 @@ fn paths_on_one_disk_share_their_medium() {
     assert!(medium_a.may_be_same(&DiskDetector::medium(&b)));
 }
 
-/// A link that leads nowhere arrives, and a move takes the original away. A pipe is reported.
-#[tokio::test]
-async fn links_move_and_pipes_are_refused() {
-    let dir = tempdir().unwrap();
-    let tree = dir.path().join("tree");
-    let out = dir.path().join("out");
+/// A file with spaces around its name, a link that leads nowhere and a pipe.
+fn odd_tree(root: &std::path::Path) -> std::path::PathBuf {
+    let tree = root.join("tree");
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(tree.join(" name "), b"x").unwrap();
     std::os::unix::fs::symlink("nowhere", tree.join("link")).unwrap();
     let pipe = std::ffi::CString::new(tree.join("pipe").to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    tree
+}
 
-    let sources = [tree.to_string_lossy().into_owned()];
-    let (items, plan) = FileScanner::scan_with_folders(&sources, &out).unwrap();
+async fn transfer_tree(tree: &std::path::Path, out: &std::path::Path, mode: TransferMode) -> (usize, usize) {
+    let (items, plan) = FileScanner::scan_with_folders(&[tree.to_string_lossy().into_owned()], out).unwrap();
     assert_eq!(items.len(), 3);
-    let config = TransferConfig { mode: TransferMode::Move, conflict_policy: ConflictPolicy::OverwriteAll, ..Default::default() };
+    let config = TransferConfig { mode, conflict_policy: ConflictPolicy::OverwriteAll, ..Default::default() };
     let stats = run(config, items, Some(plan)).await;
-
-    assert_eq!((stats.completed_files, stats.failed_files), (2, 1));
     assert_eq!(std::fs::read_link(out.join("tree/link")).unwrap().to_str(), Some("nowhere"));
     assert_eq!(std::fs::read(out.join("tree/ name ")).unwrap(), b"x");
+    (stats.completed_files, stats.failed_files)
+}
+
+#[tokio::test]
+async fn a_pipe_is_refused_and_the_rest_arrives() {
+    let dir = tempdir().unwrap();
+    let tree = odd_tree(dir.path());
+    assert_eq!(transfer_tree(&tree, &dir.path().join("out"), TransferMode::Copy).await, (2, 1));
+}
+
+/// To another file system, where a rename is not enough.
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn a_move_to_another_disk_takes_the_originals_away() {
+    let (dir, other) = (tempdir().unwrap(), tempfile::tempdir_in("/dev/shm").unwrap());
+    let tree = odd_tree(dir.path());
+    let device = |path: &std::path::Path| std::fs::metadata(path).unwrap().dev();
+    assert_ne!(device(dir.path()), device(other.path()));
+
+    assert_eq!(transfer_tree(&tree, other.path(), TransferMode::Move).await, (2, 1));
     assert!(!tree.join(" name ").exists() && std::fs::symlink_metadata(tree.join("link")).is_err());
+    assert!(std::fs::symlink_metadata(tree.join("pipe")).is_ok(), "what was not copied stays");
 }

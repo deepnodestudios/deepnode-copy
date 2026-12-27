@@ -148,8 +148,9 @@ fn test_bom_and_file_list_parsing() {
     let mut file = std::fs::File::create(&list_file).unwrap();
     // Write UTF-8 BOM
     file.write_all(&[0xef, 0xbb, 0xbf]).unwrap();
-    // Write sample_file path with quotes
-    writeln!(file, "\"{}\"", sample_file.display()).unwrap();
+    // Windows programs write quotes around a path; on unix they would be part of the name.
+    let quote = if cfg!(windows) { "\"" } else { "" };
+    writeln!(file, "{quote}{}{quote}", sample_file.display()).unwrap();
     drop(file);
 
     let parsed = deepnode_core::read_file_list(&list_file);
