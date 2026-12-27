@@ -1,0 +1,14 @@
+[Nemo Action]
+Active=true
+Name=Copy or move with DeepNode Copy
+Name[tr]=DeepNode Copy ile kopyala veya taşı
+Comment=Copy or move selected items with DeepNode Copy
+Comment[tr]=Seçili öğeleri DeepNode Copy ile kopyala veya taşı
+# Nemo splits Exec with g_shell_parse_argv and spawns directly (no shell);
+# Quote=double keeps paths with spaces or apostrophes as separate arguments.
+Exec=deepnode-copy %F
+Icon-Name=deepnode-copy
+Selection=notnone
+Extensions=any;
+Quote=double
+Dependencies=deepnode-copy;

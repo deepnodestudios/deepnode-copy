@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DeepNode Copy
+GenericName=File Copy Manager
+GenericName[tr]=Dosya Kopyalama Yöneticisi
+Comment=Copy, move, and verify files with DeepNode Copy
+Comment[tr]=DeepNode Copy ile dosyaları kopyala, taşı ve doğrula
+Exec=deepnode-copy %F
+Icon=deepnode-copy
+Terminal=false
+Categories=Utility;FileTools;
+# No MimeType: on a desktop without a chosen program for folders or unknown files this one would
+# open them, and "show in folder" of the program itself would come back to it.

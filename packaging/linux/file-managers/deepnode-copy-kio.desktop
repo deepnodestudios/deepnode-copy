@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Service
+# Match any selected files or folders on local filesystems only (avoid kioexec on remote URLs).
+MimeType=all/allfiles;inode/directory;
+X-KDE-Protocols=file
+X-KDE-Priority=TopLevel
+Actions=DeepNodeCopy;
+
+[Desktop Action DeepNodeCopy]
+Name=Copy or move with DeepNode Copy
+Name[tr]=DeepNode Copy ile kopyala veya taşı
+Icon=deepnode-copy
+# %F passes selected paths as separate arguments directly without invoking a shell.
+Exec=deepnode-copy %F
