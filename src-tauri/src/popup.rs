@@ -622,57 +622,39 @@ pub fn centered_rect(_logical: (f64, f64)) -> Option<Rect> {
 #[cfg(unix)]
 #[derive(Default)]
 pub struct Placement {
-    placed_at: std::cell::Cell<Option<(i32, i32)>>,
     moved_to: std::cell::Cell<Option<(i32, i32)>>,
     dragged: std::cell::Cell<bool>,
 }
 
 #[cfg(unix)]
 impl Placement {
-    /// Call right after `show()` when the window was not on screen before. Returns `false` if the
-    /// native window does not exist yet (or has no size yet) so the caller can try once more.
-    pub fn apply(&self, window: &slint::Window) -> bool {
-        enum Outcome {
-            Retry,
-            Skip,
-            Placed((i32, i32)),
+    pub fn apply_if_shown(&self, window: &slint::Window) {
+        if window.is_visible() && !self.dragged.get() {
+            self.apply(window);
         }
+    }
+
+    /// Without a monitor or a size of its own the window stays where it is.
+    pub fn apply(&self, window: &slint::Window) {
         let moved_to = self.moved_to.get();
-        let outcome = window.with_winit_window(|window| {
+        window.with_winit_window(|window| {
             let target = match moved_to {
                 Some((x, y)) => winit::dpi::PhysicalPosition::new(x, y),
                 None => {
-                    let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) else {
-                        return Outcome::Skip;
-                    };
-                    let size = window.outer_size();
-                    if size.width == 0 || size.height == 0 {
-                        return Outcome::Retry;
-                    }
-                    let screen = monitor.size();
-                    if screen.width == 0 || screen.height == 0 {
-                        return Outcome::Skip;
+                    let monitor = window.current_monitor().or_else(|| window.primary_monitor())?;
+                    let (screen, size) = (monitor.size(), window.outer_size());
+                    if screen.width == 0 || size.width == 0 {
+                        return None;
                     }
                     center_position(monitor.position(), screen, size)
                 }
             };
             window.set_outer_position(target);
-            Outcome::Placed((target.x, target.y))
+            Some(())
         });
-        match outcome {
-            Some(Outcome::Placed(at)) => {
-                self.placed_at.set(Some(at));
-                true
-            }
-            Some(Outcome::Skip) => {
-                self.placed_at.set(None);
-                true
-            }
-            Some(Outcome::Retry) | None => false,
-        }
     }
 
-    /// Notes that the user dragged the window, in case no monitor was known when it first opened.
+    /// Only a window the user has moved keeps its place.
     pub fn note_drag(&self) {
         self.dragged.set(true);
     }
@@ -688,11 +670,10 @@ impl Placement {
                 normal.then(|| window.outer_position().ok()).flatten()
             })
             .flatten();
+        let dragged = self.dragged.replace(false);
         let Some(pos) = pos else { return };
         let at = (pos.x, pos.y);
-        if self.placed_at.get().is_some_and(|placed| placed != at)
-            || (self.placed_at.get().is_none() && self.dragged.get())
-        {
+        if dragged {
             self.moved_to.set(Some(at));
         }
     }

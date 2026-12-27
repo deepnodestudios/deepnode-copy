@@ -148,24 +148,26 @@ impl Follower {
             self.window.window().set_position(slint::PhysicalPosition::new(target.left, target.top));
         }
         #[cfg(unix)]
-        let needs_placement = !self.window.window().is_visible();
+        let appears = !self.window.window().is_visible();
         if let Err(e) = self.window.show() {
             log_engine(&format!("copy window could not be shown: {e}"));
             return ui_thread::give_up();
         }
         #[cfg(unix)]
-        let needs_placement = needs_placement && !self.placement.apply(self.window.window());
+        if appears {
+            self.placement.apply(self.window.window());
+            // A window manager on X11 chooses a place of its own when it takes the window over.
+            slint::Timer::single_shot(Duration::from_millis(120), || {
+                ui_thread::with(|windows| windows.copy.placement.apply_if_shown(windows.copy.window.window()))
+            });
+        }
         self.window.window().set_minimized(false);
         self.timer.start(slint::TimerMode::Repeated, REFRESH, || {
             ui_thread::with(|windows| windows.copy.tick());
         });
         // The Windows window exists once the event loop has seen the request.
-        slint::Timer::single_shot(Duration::ZERO, move || {
+        slint::Timer::single_shot(Duration::ZERO, || {
             ui_thread::with(|windows| {
-                #[cfg(unix)]
-                if needs_placement && windows.copy.window.window().is_visible() {
-                    windows.copy.placement.apply(windows.copy.window.window());
-                }
                 windows.copy.take_foreground();
                 signals::announce_takeover();
                 windows.hide_details();

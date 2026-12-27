@@ -244,22 +244,22 @@ impl Details {
         window.set_maximized(false);
         window.set_size(slint::LogicalSize::new(SIZE.0 as f32, SIZE.1 as f32));
         #[cfg(unix)]
-        let needs_placement = !window.is_visible();
+        let appears = !window.is_visible();
         if let Err(e) = self.window.show() {
             log_engine(&format!("the detailed window could not be shown: {e}"));
             return ui_thread::give_up();
         }
         #[cfg(unix)]
-        let needs_placement = needs_placement && !self.placement.apply(window);
+        if appears {
+            self.placement.apply(window);
+            // A window manager on X11 chooses a place of its own when it takes the window over.
+            slint::Timer::single_shot(Duration::from_millis(120), || with(|details| details.placement.apply_if_shown(details.window.window())));
+        }
         window.set_minimized(false);
         self.timer.start(slint::TimerMode::Repeated, REFRESH, || with(Details::tick));
         // The Windows window exists once the event loop has seen the request.
-        slint::Timer::single_shot(Duration::ZERO, move || {
+        slint::Timer::single_shot(Duration::ZERO, || {
             with(|details| {
-                #[cfg(unix)]
-                if needs_placement && details.window.window().is_visible() {
-                    details.placement.apply(details.window.window());
-                }
                 details.bring_to_front();
                 signals::announce_takeover();
                 log_engine("detailed window opened");
