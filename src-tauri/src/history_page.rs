@@ -513,9 +513,9 @@ mod tests {
 
     #[test]
     fn a_row_shows_the_checksum_and_marks_it_when_copied() {
-        let row = history_file_row(&file(r"D:\Arşiv\film.mkv", "completed"), Some("AB12"), "tr");
+        let row = history_file_row(&file("D:/Arşiv/film.mkv", "completed"), Some("AB12"), "tr");
         assert_eq!((row.name.as_str(), row.size.as_str(), row.hash.as_str(), row.copied), ("film.mkv", "2.0 KB", "AB12", true));
-        let row = history_file_row(&file(r"D:\not.txt", "failed"), Some("AB12"), "tr");
+        let row = history_file_row(&file("D:/not.txt", "failed"), Some("AB12"), "tr");
         assert_eq!((row.outcome, row.error.as_str(), row.copied), (Outcome::Failed, "Disk dolu", false));
     }
 }

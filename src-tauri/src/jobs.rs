@@ -107,6 +107,10 @@ pub struct Listed {
     pub recent: bool,
     /// The disk a waiting job needs and another one uses.
     pub waits_for: Option<String>,
+    /// A running transfer reads or writes files this waiting job needs.
+    pub same_files: bool,
+    /// Name of the disk or mount point the first source lies on.
+    pub from: Option<String>,
     /// It waits to copy only what failed before.
     pub again: bool,
 }
@@ -120,6 +124,8 @@ impl Listed {
             phase: Phase::Waiting,
             recent: true,
             waits_for: None,
+            same_files: false,
+            from: None,
             again: false,
         }
     }
@@ -160,6 +166,9 @@ impl Jobs {
             phase: entry.phase,
             recent: entry.round == self.round,
             waits_for: (entry.phase == Phase::Waiting).then(|| self.occupied(entry)).flatten(),
+            // Asked several times a second: only when no disk explains the waiting.
+            same_files: entry.phase == Phase::Waiting && self.occupied(entry).is_none() && self.shares_running_files(entry),
+            from: entry.places.first().map(|place| place.name.clone()),
             again: entry.again,
         };
         self.entries.iter().map(line).collect()
@@ -262,12 +271,22 @@ impl Jobs {
         entry.places.iter().find(shared).map(|place| place.name.clone())
     }
 
-    /// The first waiting job whose disks nobody uses. From here on it runs.
+    /// Whether a running or canceling transfer reads or writes any of this job's files.
+    fn shares_running_files(&self, entry: &Entry) -> bool {
+        self.entries
+            .iter()
+            .filter(|other| other.holds_disks() && other.transfer.id != entry.transfer.id)
+            .any(|other| share_files(&entry.job, &other.job))
+    }
+
+    /// The first waiting job whose disks and files nobody uses. From here on it runs.
     fn take_ready(&mut self) -> Option<Start> {
         if self.reserved {
             return None;
         }
-        let ready = |entry: &Entry| entry.phase == Phase::Waiting && self.occupied(entry).is_none();
+        let ready = |entry: &Entry| {
+            entry.phase == Phase::Waiting && self.occupied(entry).is_none() && !self.shares_running_files(entry)
+        };
         let id = self.entries.iter().find(|entry| ready(entry))?.transfer.id;
         self.take(id)
     }
@@ -285,8 +304,7 @@ impl Jobs {
     fn take_now(&mut self, id: u64) -> Result<Start, Refusal> {
         let entry = self.entries.iter().find(|entry| entry.transfer.id == id && entry.phase == Phase::Waiting);
         let Some(entry) = entry.filter(|_| !self.reserved) else { return Err(Refusal::TooLate) };
-        let running = self.entries.iter().filter(|other| other.holds_disks());
-        if running.into_iter().any(|other| share_files(&entry.job, &other.job)) {
+        if self.shares_running_files(entry) {
             return Err(Refusal::SameFiles);
         }
         self.take(id).ok_or(Refusal::TooLate)
@@ -375,6 +393,7 @@ struct Start {
 }
 
 /// The disks a job needs. They are asked for by drive, however many files there are.
+#[cfg(windows)]
 fn places_of(sources: &[String], destination: &String) -> Vec<Place> {
     let paths = sources.iter().filter(|source| !source.starts_with('*')).chain([destination]);
     let mut seen = HashSet::new();
@@ -388,29 +407,125 @@ fn places_of(sources: &[String], destination: &String) -> Vec<Place> {
     places
 }
 
+/// The disks a job needs. Asked once per distinct parent folder of the sources and for the
+/// destination, keeping one place per medium.
+#[cfg(unix)]
+fn places_of(sources: &[String], destination: &String) -> Vec<Place> {
+    let source_folders = sources.iter().filter(|source| !source.starts_with('*')).map(|source| {
+        source_folder(Path::new(source))
+    });
+    let mut asked = HashSet::new();
+    let mut places: Vec<Place> = Vec::new();
+    for path in source_folders.chain([Path::new(destination)]) {
+        if !asked.insert(path) {
+            continue;
+        }
+        let medium = DiskDetector::medium(path);
+        if !places.iter().any(|place| place.medium == medium) {
+            places.push(Place { medium, name: drive_of(&path.to_string_lossy()) });
+        }
+    }
+    places
+}
+
+#[cfg(unix)]
+fn source_folder(path: &Path) -> &Path {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| std::fs::symlink_metadata(path).ok().map(|meta| meta.dev());
+    match path.parent() {
+        // A whole disk, such as /media/usb: its folder is on another one.
+        Some(parent) if device(path).is_some() && device(path) != device(parent) => path,
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => path,
+    }
+}
+
 #[cfg(windows)]
 pub fn disks_of(sources: &[String], destination: &String) -> Vec<Medium> {
     places_of(sources, destination).into_iter().map(|place| place.medium).collect()
 }
 
-/// `D:` or `\\server\share`.
+/// `D:` or `\\server\share` on Windows; the mount point's name on unix.
 pub fn drive_of(path: &str) -> String {
-    let path = path.replace('/', "\\");
-    match path.strip_prefix(r"\\") {
-        Some(share) => format!(r"\\{}", share.splitn(3, '\\').take(2).collect::<Vec<_>>().join("\\")),
-        None => path.split('\\').next().unwrap_or_default().to_uppercase(),
+    #[cfg(windows)]
+    {
+        let path = path.replace('/', "\\");
+        match path.strip_prefix(r"\\") {
+            Some(share) => format!(r"\\{}", share.splitn(3, '\\').take(2).collect::<Vec<_>>().join("\\")),
+            None => path.split('\\').next().unwrap_or_default().to_uppercase(),
+        }
     }
+    #[cfg(unix)]
+    {
+        mount_name(Path::new(path))
+    }
+}
+
+/// Last part of the mount point holding `path`, or `/` for the root filesystem.
+#[cfg(unix)]
+fn mount_name(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    let mut probe = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return String::new(),
+        }
+    };
+    let dev = loop {
+        if let Ok(meta) = std::fs::metadata(&probe) {
+            break meta.dev();
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent.to_path_buf(),
+            _ => return String::new(),
+        }
+    };
+    let mut mount = std::fs::canonicalize(&probe).unwrap_or(probe);
+    while let Some(parent) = mount.parent() {
+        if parent == mount {
+            break;
+        }
+        if std::fs::metadata(parent).is_ok_and(|meta| meta.dev() == dev) {
+            mount = parent.to_path_buf();
+        } else {
+            break;
+        }
+    }
+    mount
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "/".to_string())
 }
 
 /// Whether one of them writes or moves something the other one reads or writes.
 fn share_files(one: &Job, other: &Job) -> bool {
-    let normalized = |path: &str| path.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    #[cfg(windows)]
+    const SEP: char = '\\';
+    #[cfg(unix)]
+    const SEP: char = '/';
+    let normalized = |path: &str| {
+        #[cfg(windows)]
+        { path.replace('/', "\\").trim_end_matches('\\').to_lowercase() }
+        // Case-insensitive on purpose so mixed-case overlaps still serialize; `\` is part of a name.
+        #[cfg(unix)]
+        { path.trim_end_matches('/').to_lowercase() }
+    };
     let read = |job: &Job| -> HashSet<String> { job.sources.iter().map(|source| normalized(source)).collect() };
     let written = |job: &Job| -> HashSet<String> {
         let target = normalized(&job.destination);
         let copies = job.sources.iter().map(|source| match normalized(last_part(source)) {
+            #[cfg(windows)]
             drive if drive.ends_with(':') => target.clone(), // all of a drive goes right into the folder
-            name => format!("{target}\\{name}"),
+            #[cfg(unix)]
+            root if root.is_empty() => target.clone(), // all of `/` goes right into the folder
+            name => format!("{target}{SEP}{name}"),
         });
         let moved = job.sources.iter().filter(|_| job.mode == "move").map(|source| normalized(source));
         copies.chain(moved).collect()
@@ -421,7 +536,7 @@ fn share_files(one: &Job, other: &Job) -> bool {
             let mut path = Some(path);
             std::iter::from_fn(move || {
                 let this = path?;
-                path = this.rsplit_once('\\').map(|(parent, _)| parent);
+                path = this.rsplit_once(SEP).map(|(parent, _)| parent);
                 Some(this)
             })
             .any(|parent| others.contains(parent))
@@ -821,7 +936,7 @@ mod tests {
     #[test]
     fn a_waiting_job_can_be_started_by_hand_unless_it_needs_the_same_files() {
         let mut jobs = Jobs::default();
-        for (source, target) in [(r"E:\Part4", r"F:\Film"), (r"G:\Part6", r"F:\Film"), (r"F:\Film\Part4\a.mkv", r"G:\")] {
+        for (source, target) in [("E:/Part4", "F:/Film"), ("G:/Part6", "F:/Film"), ("F:/Film/Part4/a.mkv", "G:/")] {
             jobs.add(job(source, target), disks(&[1]), false);
         }
         assert_eq!(start(&mut jobs), [1]);
@@ -832,16 +947,39 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_job_waits_when_it_shares_files_even_on_other_disks() {
+        let mut jobs = Jobs::default();
+        let first = jobs.add(job("E:/Part4", "F:/Film"), disks(&[1]), false).unwrap();
+        jobs.add(job("F:/Film/Part4/a.mkv", "G:/Out"), disks(&[2]), false);
+        assert_eq!(start(&mut jobs), [first]);
+        assert_eq!(phases(&jobs), [Running, Waiting]);
+        let listed = jobs.list();
+        assert_eq!((listed[1].waits_for.as_deref(), listed[1].same_files), (None, true));
+        jobs.finish(first, 0);
+        assert_eq!(start(&mut jobs), [2]);
+    }
+
+    #[test]
     fn jobs_share_files_when_one_writes_what_the_other_uses() {
         let moved = |source, target| Job { mode: "move".into(), ..job(source, target) };
-        let base = job(r"E:\Part4", r"F:\Film");
-        assert!(share_files(&base, &job(r"G:\part4\", "f:/film/")), "the same folder is written twice");
-        assert!(share_files(&base, &job(r"F:\Film", r"G:\")), "what is being written would be read");
-        assert!(share_files(&base, &job(r"G:\a", r"F:\Film\Part4\alt")));
-        assert!(share_files(&base, &moved(r"E:\Part4\a.mkv", r"G:\")), "it would be moved away");
-        assert!(!share_files(&base, &job(r"E:\Part4", r"G:\")), "both only read it");
-        assert!(!share_files(&base, &job(r"G:\Part40", r"F:\Film")));
-        assert!(share_files(&base, &job(r"G:\", r"F:\Film")), "a whole drive may contain that name");
+        let base = job("E:/Part4", "F:/Film");
+        assert!(share_files(&base, &job("G:/part4/", "f:/film/")), "the same folder is written twice");
+        assert!(share_files(&base, &job("F:/Film", "G:/")), "what is being written would be read");
+        assert!(share_files(&base, &job("G:/a", "F:/Film/Part4/alt")));
+        assert!(share_files(&base, &moved("E:/Part4/a.mkv", "G:/")), "it would be moved away");
+        assert!(!share_files(&base, &job("E:/Part4", "G:/")), "both only read it");
+        assert!(!share_files(&base, &job("G:/Part40", "F:/Film")));
+        #[cfg(windows)]
+        {
+            assert!(share_files(&job(r"E:\Part4", r"F:\Film"), &job(r"G:\part4\", "f:/film/")));
+            assert!(share_files(&base, &job(r"G:\", r"F:\Film")), "a whole drive may contain that name");
+        }
+        #[cfg(unix)]
+        {
+            assert!(share_files(&job("/mnt/a/Part4", "/mnt/b/Film"), &job("/", "/mnt/b/Film")));
+            // Backslashes are ordinary characters on unix, not separators.
+            assert!(!share_files(&job(r"/mnt/a/x\y", "/mnt/b/out"), &job("/mnt/c/y", "/mnt/b/out")));
+        }
     }
 
     #[test]
@@ -941,12 +1079,31 @@ mod tests {
         assert!(jobs.is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn drives_are_named_as_the_user_knows_them() {
         assert_eq!(drive_of(r"f:\Medya\Filmler"), "F:");
         assert_eq!(drive_of(r"\\NAS\film\a\b.mkv"), r"\\NAS\film");
         let places = places_of(&[r"C:\a".into(), r"c:\b".into()], &r"C:\c".into());
         assert_eq!(places.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_places_cover_source_folder_and_destination() {
+        let dir = std::env::temp_dir().join(format!("deepnode_places_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt").to_string_lossy().into_owned();
+        let b = dir.join("b.txt").to_string_lossy().into_owned();
+        let dest = dir.join("out/nested").to_string_lossy().into_owned();
+
+        let expected = Place { medium: DiskDetector::medium(&dir), name: drive_of(&dir.to_string_lossy()) };
+        assert!(!expected.name.is_empty());
+        assert_eq!(drive_of("/"), "/");
+        assert_eq!(drive_of(&dest), expected.name);
+        assert_eq!(places_of(&[a, b], &dest), vec![expected]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

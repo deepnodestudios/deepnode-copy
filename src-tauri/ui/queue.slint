@@ -197,6 +197,7 @@ export component FileList inherits Rectangle {
     in property <bool> all-selected;
     /// Files hover over the window, coming from Explorer.
     in property <bool> dropping;
+    in property <bool> drop-on-target: true;
 
     callback add-files;
     callback add-folder;
@@ -314,7 +315,7 @@ export component FileList inherits Rectangle {
                         font-size: 17px;
                         font-weight: 600;
                     }
-                    Text {
+                    if root.drop-on-target: Text {
                         horizontal-alignment: center;
                         text: Say.t("Bir klasörü hedef kutusuna bırakırsan hedef olur.", "Drop a folder on the target box to make it the target.");
                         color: Look.faint;

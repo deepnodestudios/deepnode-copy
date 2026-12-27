@@ -786,13 +786,13 @@ pub fn show_in_folder(path: &str) -> Result<(), String> {
     {
         let clean = clean_path_str(path);
         let target_path = validate_filesystem_path(&clean)?;
-        if !target_path.exists() {
+        if !path_exists(&target_path) {
             return Err(format!("Dosya veya klasör bulunamadı: {:?}", target_path));
         }
-        if !target_path.is_file() {
+        if target_path.is_dir() {
             return open_folder(path);
         }
-        // macOS reveals the file in Finder; elsewhere the folder opens, there is no selection.
+        // macOS reveals the file or link in Finder; elsewhere the folder opens, there is no selection.
         #[cfg(target_os = "macos")]
         let opened = std::process::Command::new("open").arg("-R").arg(&target_path).spawn();
         #[cfg(not(target_os = "macos"))]
@@ -979,7 +979,8 @@ fn try_send_args_to_existing_instance(args: &[String]) -> bool {
     writeln!(stream, "{}", json).is_ok() && stream.read_exact(&mut reply).is_ok() && reply[0] == IPC_CONFIRMED
 }
 
-/// The socket that marks the primary instance, in the runtime dir or the data folder.
+/// The socket that marks the primary instance: runtime dir, per-user temp dir on macOS (short
+/// enough for `sun_path`), or the data folder.
 #[cfg(unix)]
 fn socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
@@ -987,31 +988,65 @@ fn socket_path() -> PathBuf {
             return PathBuf::from(dir).join("deepnode-copy.sock");
         }
     }
-    data_folder().join("deepnode-copy.sock")
+    #[cfg(target_os = "macos")]
+    {
+        std::env::temp_dir().join("deepnode-copy.sock")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        data_folder().join("deepnode-copy.sock")
+    }
 }
 
 #[cfg(unix)]
 static PRIMARY_SOCKET: std::sync::Mutex<Option<std::os::unix::net::UnixListener>> = std::sync::Mutex::new(None);
-/// The socket file is this process's own.
+/// Path and `(dev, ino)` of the socket file this process bound.
 #[cfg(unix)]
-static IS_PRIMARY: AtomicBool = AtomicBool::new(false);
+static OWNED_SOCKET: std::sync::Mutex<Option<(PathBuf, u64, u64)>> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn socket_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
 
 /// Binds the primary socket. One whose owner is gone is stale and may be replaced.
 #[cfg(unix)]
-fn bind_or_replace_stale(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+fn bind_or_replace_stale(path: &Path) -> std::io::Result<(std::os::unix::net::UnixListener, (u64, u64))> {
+    use std::io::ErrorKind;
     use std::os::unix::net::{UnixListener, UnixStream};
     // One at a time: of two that find a stale socket, the second would remove the new one of the first.
     let turn = std::fs::File::create(path.with_extension("lock"))?;
     turn.lock()?;
-    match UnixListener::bind(path) {
-        Err(e)
-            if e.kind() == std::io::ErrorKind::AddrInUse
-                && UnixStream::connect(path).is_err()
-                && std::fs::remove_file(path).is_ok() =>
-        {
-            UnixListener::bind(path)
-        }
-        result => result,
+    let listener = match UnixListener::bind(path) {
+        Err(e) if e.kind() == ErrorKind::AddrInUse => match UnixStream::connect(path) {
+            // Replace only when no process listens; a full backlog or EINTR can fail differently.
+            Err(connect_err) if connect_err.kind() == ErrorKind::ConnectionRefused => {
+                if let Err(rm) = std::fs::remove_file(path) {
+                    if rm.kind() != ErrorKind::NotFound {
+                        return Err(rm);
+                    }
+                }
+                UnixListener::bind(path)?
+            }
+            _ => return Err(e),
+        },
+        result => result?,
+    };
+    let id = socket_id(path).ok_or_else(|| std::io::Error::other("bound socket disappeared"))?;
+    Ok((listener, id))
+}
+
+/// Removes the socket file only if it is still the one this process bound, under the same lock.
+#[cfg(unix)]
+fn remove_socket_if_owned(path: &Path, owned: (u64, u64)) {
+    let Ok(turn) = std::fs::File::create(path.with_extension("lock")) else { return };
+    if turn.lock().is_err() {
+        return;
+    }
+    if socket_id(path) == Some(owned) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1251,10 +1286,8 @@ pub async fn finish_closing(app: AppHandle, state: AppState) {
     flush_telemetry();
     // Give up the single-instance role first, or the new process would report back to us.
     #[cfg(unix)]
-    {
-        if IS_PRIMARY.load(Ordering::SeqCst) {
-            let _ = std::fs::remove_file(socket_path());
-        }
+    if let Some((path, dev, ino)) = OWNED_SOCKET.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        remove_socket_if_owned(&path, (dev, ino));
     }
     if !deferred.is_empty() {
         #[cfg(windows)]
@@ -1284,6 +1317,14 @@ pub fn destination_folder(path: &str) -> String {
     }
 }
 
+/// A dangling link still exists as a link on unix; Windows keeps its plain check.
+fn path_exists(path: &Path) -> bool {
+    #[cfg(unix)]
+    { std::fs::symlink_metadata(path).is_ok() }
+    #[cfg(windows)]
+    { path.exists() }
+}
+
 /// The files a transfer of these sources would copy. May take long on slow drives.
 pub fn find_files(sources: &[String]) -> Result<Vec<FileItem>, String> {
     let mut validated_sources = Vec::new();
@@ -1299,7 +1340,7 @@ pub fn find_files(sources: &[String]) -> Result<Vec<FileItem>, String> {
                 }
             }
         } else if let Ok(src_path) = validate_filesystem_path(&clean) {
-            if src_path.exists() {
+            if path_exists(&src_path) {
                 validated_sources.push(src_path.to_string_lossy().to_string());
             }
         }
@@ -2041,7 +2082,7 @@ pub async fn begin_transfer(
             }
         } else {
             let src_path = validate_filesystem_path(&clean).map_err(|e| format!("Geçersiz kaynak yolu: {}", e))?;
-            if src_path.exists() {
+            if path_exists(&src_path) {
                 validated_sources.push(src_path.to_string_lossy().to_string());
             }
         }
@@ -3598,7 +3639,7 @@ fn check_single_instance(raw_args: &[String]) -> bool {
             }
             match bind_or_replace_stale(&path) {
                 // This is the primary instance: keep the socket for the life of the process.
-                Ok(listener) => {
+                Ok((listener, (dev, ino))) => {
                     let _ = listener.set_nonblocking(true);
                     log_engine(&format!(
                         "Primary instance socket bound successfully (PID: {}, path={:?})",
@@ -3606,7 +3647,7 @@ fn check_single_instance(raw_args: &[String]) -> bool {
                         path
                     ));
                     *PRIMARY_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
-                    IS_PRIMARY.store(true, Ordering::SeqCst);
+                    *OWNED_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, dev, ino));
                     return true;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
@@ -3767,7 +3808,7 @@ fn check_single_instance(raw_args: &[String]) -> bool {
         let app = AppHandle;
         let taskbar_state = state.clone();
         std::thread::spawn(move || taskbar::run(taskbar_state));
-        if launch_args.is_silent {
+        if launch_args.is_silent && launch_args.sources.is_empty() {
             log_engine("Application started in silent background mode, without a window.");
         } else {
             carry_out(&app, &state, launch_args);
@@ -4056,12 +4097,50 @@ mod cli_args_tests {
         assert!(path.exists());
         assert!(UnixStream::connect(&path).is_err());
 
-        let new = bind_or_replace_stale(&path).unwrap();
+        let (new, id) = bind_or_replace_stale(&path).unwrap();
         assert!(UnixStream::connect(&path).is_ok());
         // A socket with a living owner stays.
         assert!(bind_or_replace_stale(&path).is_err());
+        remove_socket_if_owned(&path, id);
+        assert!(!path.exists());
         drop(new);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_socket_is_never_removed() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = PathBuf::from(format!("/tmp/deepnode_live_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deepnode-copy.sock");
+
+        // An earlier owner exits and a new one replaces the stale socket.
+        let (first, first_id) = bind_or_replace_stale(&path).unwrap();
+        drop(first);
+        let (live, live_id) = bind_or_replace_stale(&path).unwrap();
+
+        // Another caller sees the live listener and must not unlink or replace it.
+        let err = bind_or_replace_stale(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(socket_id(&path), Some(live_id));
+        assert!(UnixStream::connect(&path).is_ok());
+
+        // An earlier owner finishing late must not remove a socket it no longer owns.
+        if first_id != live_id {
+            remove_socket_if_owned(&path, first_id);
+            assert_eq!(socket_id(&path), Some(live_id));
+        }
+        remove_socket_if_owned(&path, (live_id.0, live_id.1.wrapping_add(1)));
+        assert_eq!(socket_id(&path), Some(live_id));
+        assert!(UnixStream::connect(&path).is_ok());
+
+        remove_socket_if_owned(&path, live_id);
+        assert!(!path.exists());
+        drop(live);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
         let _ = std::fs::remove_dir(&dir);
     }
 }

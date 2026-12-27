@@ -386,6 +386,10 @@ impl Desk {
 
     /// Sorts the files into the source folders they come from; the innermost one counts.
     fn rebuild(&mut self) {
+        #[cfg(windows)]
+        const SEP: char = '\\';
+        #[cfg(unix)]
+        const SEP: char = '/';
         let mut found: HashMap<String, usize> = HashMap::new();
         let mut folders: Vec<Folder> = Vec::new();
         for source in &self.sources {
@@ -399,7 +403,7 @@ impl Desk {
         for (index, file) in self.files.iter().enumerate() {
             let path = normalized(&file.src_path.to_string_lossy());
             let mut above = path.as_str();
-            while let Some((parent, _)) = above.rsplit_once('\\') {
+            while let Some((parent, _)) = above.rsplit_once(SEP) {
                 if let Some(&folder) = found.get(parent) {
                     folders[folder].members.push(index);
                     folder_of[index] = Some(folder);
@@ -450,13 +454,27 @@ impl Desk {
 }
 
 fn normalized(path: &str) -> String {
-    path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        path.trim_end_matches('/').to_lowercase()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        path.trim_end_matches('/').to_string()
+    }
 }
 
-/// The name at the end of a path, also of `D:\`.
+/// The name at the end of a path, also of `D:\` or `/`.
 pub fn last_part(path: &str) -> &str {
-    let trimmed = path.trim_end_matches(['\\', '/']);
-    match trimmed.rsplit(['\\', '/']).next() {
+    #[cfg(windows)]
+    let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next();
+    #[cfg(unix)]
+    let name = path.trim_end_matches('/').rsplit('/').next();
+    match name {
         Some(name) if !name.is_empty() => name,
         _ => path,
     }
@@ -479,13 +497,26 @@ mod tests {
 
     fn desk() -> Desk {
         let mut desk = Desk::default();
-        desk.add_sources([r"D:\Proje".into(), r"D:\Proje\kod".into(), r"C:\not.txt".into(), r"D:\Boş".into()]);
-        desk.set_preview(vec![
-            file(1, r"D:\Proje\a.txt"),
-            file(2, r"d:\proje\KOD\b.rs"),
-            file(3, r"C:\not.txt"),
-            file(4, r"D:\Proje\alt\c.txt"),
-        ]);
+        #[cfg(windows)]
+        {
+            desk.add_sources([r"D:\Proje".into(), r"D:\Proje\kod".into(), r"C:\not.txt".into(), r"D:\Boş".into()]);
+            desk.set_preview(vec![
+                file(1, r"D:\Proje\a.txt"),
+                file(2, r"d:\proje\KOD\b.rs"),
+                file(3, r"C:\not.txt"),
+                file(4, r"D:\Proje\alt\c.txt"),
+            ]);
+        }
+        #[cfg(unix)]
+        {
+            desk.add_sources(["/Proje".into(), "/Proje/kod".into(), "/not.txt".into(), "/Boş".into()]);
+            desk.set_preview(vec![
+                file(1, "/Proje/a.txt"),
+                file(2, "/Proje/kod/b.rs"),
+                file(3, "/not.txt"),
+                file(4, "/Proje/alt/c.txt"),
+            ]);
+        }
         desk
     }
 
@@ -575,7 +606,10 @@ mod tests {
         let mut desk = desk();
         desk.tick(0);
         desk.remove_selected();
+        #[cfg(windows)]
         assert_eq!(desk.excluded(), [PathBuf::from(r"D:\Proje\a.txt"), PathBuf::from(r"D:\Proje\alt\c.txt")]);
+        #[cfg(unix)]
+        assert_eq!(desk.excluded(), [PathBuf::from("/Proje/a.txt"), PathBuf::from("/Proje/alt/c.txt")]);
         assert_eq!(desk.rows(), [Row::Folder(0), Row::File(0), Row::File(1)]);
         desk.toggle_all();
         desk.remove_selected();
@@ -585,8 +619,8 @@ mod tests {
     #[test]
     fn only_rows_that_changed_are_redrawn() {
         let mut desk = Desk::default();
-        let mut files = vec![file(1, r"D:\Proje\a.txt"), file(2, r"D:\Proje\b.txt"), file(3, r"C:\c.txt")];
-        let sources = [r"D:\Proje", r"C:\c.txt"];
+        let mut files = vec![file(1, "D:/Proje/a.txt"), file(2, "D:/Proje/b.txt"), file(3, "C:/c.txt")];
+        let sources = ["D:/Proje", "C:/c.txt"];
         assert_eq!(desk.follow(&transfer(1, "transferring", files.clone(), &sources)), Some(Change::Transfer));
         assert_eq!(desk.follow(&transfer(1, "transferring", files.clone(), &sources)), Some(Change::Rows(vec![])));
 
@@ -631,9 +665,41 @@ mod tests {
 
     #[test]
     fn names_at_the_end_of_paths() {
-        assert_eq!(last_part(r"D:\Yedekler\proje\"), "proje");
-        assert_eq!(last_part(r"D:\"), "D:");
+        #[cfg(windows)]
+        {
+            assert_eq!(last_part(r"D:\Yedekler\proje\"), "proje");
+            assert_eq!(last_part(r"D:\"), "D:");
+        }
         assert_eq!(last_part("C:/a/b.txt"), "b.txt");
         assert_eq!(last_part(""), "");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn folders_differing_only_in_case_stay_apart() {
+        let mut desk = Desk::default();
+        desk.add_sources(["/home/me/Docs".into(), "/home/me/docs".into()]);
+        desk.set_preview(vec![file(1, "/home/me/Docs/a.txt"), file(2, "/home/me/docs/b.txt")]);
+        assert_eq!(desk.rows(), [Row::Folder(0), Row::File(0), Row::Folder(1), Row::File(1)]);
+        assert_eq!((desk.folder(0).name.as_str(), desk.folder(1).name.as_str()), ("Docs", "docs"));
+        desk.tick(0);
+        desk.remove_selected();
+        assert_eq!(desk.excluded(), [PathBuf::from("/home/me/Docs/a.txt")]);
+        assert_eq!(desk.files().len(), 1);
+        assert_eq!(desk.files()[0].id, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backslashes_are_part_of_unix_names() {
+        assert_eq!(last_part(r"/home/me/a\b.txt"), r"a\b.txt");
+        assert_eq!(last_part(r"/home/me/dir\"), r"dir\");
+        assert_eq!(last_part("/"), "/");
+
+        let mut desk = Desk::default();
+        desk.add_sources([r"/home/me/a\b".into()]);
+        desk.set_preview(vec![file(1, r"/home/me/a\b/c\d.txt")]);
+        assert_eq!(desk.rows(), [Row::Folder(0), Row::File(0)]);
+        assert_eq!(desk.folder(0).name, r"a\b");
     }
 }

@@ -180,15 +180,18 @@ fn select_backend() -> Result<(), slint::PlatformError> {
 /// The loop is built on the calling thread, which is the main one.
 #[cfg(unix)]
 fn select_backend() -> Result<(), slint::PlatformError> {
-    let backend = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into());
+    let selector = || slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into());
     // On Wayland winit cannot receive dropped files yet; its X11 window, which every common desktop
-    // offers there as well, can.
+    // offers there as well, can. Fall back to the default backend when X11 is unavailable.
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
         use slint::winit_030::winit::{event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11};
         let mut event_loop = EventLoop::with_user_event();
         event_loop.with_x11();
-        return backend.with_winit_event_loop_builder(event_loop).select();
+        match selector().with_winit_event_loop_builder(event_loop).select() {
+            Ok(()) => return Ok(()),
+            Err(e) => log_engine(&format!("X11 backend failed, retrying without forcing X11: {e}")),
+        }
     }
-    backend.select()
+    selector().select()
 }

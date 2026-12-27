@@ -180,6 +180,7 @@ impl Details {
         let jobs = Rc::new(VecModel::default());
         window.set_jobs(ModelRc::from(jobs.clone()));
         window.set_preparing(true);
+        window.set_drop_on_target(cfg!(windows));
         let curve = Rc::new(RefCell::new(Arc::<Mutex<Curve>>::default()));
         window.on_speed_curve({
             let curve = curve.clone();
@@ -588,7 +589,9 @@ impl Details {
         );
         self.window.set_active(active);
         self.window.set_waiting(waiting);
-        self.window.set_waiting_note(if waiting { waiting_note(line.waits_for.as_deref(), language) } else { String::new() }.into());
+        self.window.set_waiting_note(
+            if waiting { waiting_note(line.waits_for.as_deref(), line.same_files, language) } else { String::new() }.into(),
+        );
         self.window.set_paused(stage == Stage::Paused);
         self.window.set_can_start(!active && !waiting && !desk.sources.is_empty());
         self.window.set_can_retry(job_phase == Phase::Over && desk.can_retry());
@@ -1008,11 +1011,7 @@ impl Details {
 
     fn start_now(&self, id: u64) {
         if jobs::start_now(&self.app, &self.state, id) == Err(Refusal::SameFiles) {
-            let text = self.text(
-                "Bu iş, süren bir aktarımın kullandığı dosyalara ihtiyaç duyuyor. O aktarım bitince kendiliğinden başlar.",
-                "This job needs files that a running transfer is using. It starts by itself when that one is done.",
-            );
-            return self.message(text, popup::MessageKind::Information);
+            return self.message(same_files_text(self.code()), popup::MessageKind::Information);
         }
         self.refresh();
     }
@@ -1404,8 +1403,17 @@ pub fn share_of(stats: &deepnode_core::engine::stats::TransferStats) -> f32 {
     stats.overall_percentage.clamp(0.0, 100.0) / 100.0
 }
 
+/// Shown when a waiting job cannot run beside a current one because their files overlap.
+fn same_files_text(language: &str) -> &'static str {
+    either(
+        language,
+        "Bu iş, süren bir aktarımın kullandığı dosyalara ihtiyaç duyuyor. O aktarım bitince kendiliğinden başlar.",
+        "This job needs files that a running transfer is using. It starts by itself when that one is done.",
+    )
+}
+
 /// Why a job has not started, and what the user can do about it.
-fn waiting_note(disk: Option<&str>, language: &str) -> String {
+fn waiting_note(disk: Option<&str>, same_files: bool, language: &str) -> String {
     match disk {
         Some(disk) => either(
             language,
@@ -1413,6 +1421,7 @@ fn waiting_note(disk: Option<&str>, language: &str) -> String {
             "{next} is in use by another transfer. This job starts by itself when that one is done. You can also start it right away, but both will be slower because they share the disk.",
         )
         .replace("{next}", disk),
+        None if same_files => same_files_text(language).to_string(),
         None => either(language, "Başlamak üzere", "About to start").to_string(),
     }
 }
@@ -1421,12 +1430,25 @@ fn job_row(line: &Listed, glance: &Glance, language: &str) -> JobRow {
     let t = |turkish, english| either(language, turkish, english).to_string();
     let (first, more) = (line.job.sources.first().map_or("", String::as_str), line.job.sources.len().saturating_sub(1));
     let title = if more > 0 { format!("{} (+{more})", last_part(first)) } else { last_part(first).to_string() };
-    let route = format!("{} → {}", jobs::drive_of(first), line.job.destination);
+    let from = line.from.clone().unwrap_or_else(|| {
+        #[cfg(windows)]
+        { jobs::drive_of(first) }
+        // Avoid touching the disk on every draw; fall back to the parent folder's name.
+        #[cfg(unix)]
+        {
+            Path::new(first)
+                .parent()
+                .map(|parent| last_part(&parent.to_string_lossy()).to_string())
+                .unwrap_or_default()
+        }
+    });
+    let route = format!("{from} → {}", line.job.destination);
     let paused = line.transfer.pause_flag.load(Ordering::Relaxed);
     let percent = || format_percent(share_of(&glance.stats) * 100.0, language);
     let (state, note) = match line.phase {
         Phase::Waiting => (JobState::Waiting, match &line.waits_for {
             Some(disk) => t("{next} boşalınca başlar", "Starts when {next} is free").replace("{next}", disk),
+            None if line.same_files => t("Sırada bekliyor", "Waiting in the queue"),
             None => t("Başlamak üzere", "About to start"),
         }),
         Phase::Running if glance.asking => (JobState::Asking, t("Cevabını bekliyor", "Waiting for your answer")),
@@ -1614,24 +1636,24 @@ mod tests {
 
     fn desk(files: Vec<FileItem>) -> Desk {
         let mut desk = Desk::default();
-        desk.set_sources(vec![r"D:\Proje".into(), r"D:\film.mkv".into()]);
+        desk.set_sources(vec!["D:/Proje".into(), "D:/film.mkv".into()]);
         desk.set_preview(files);
         desk
     }
 
     fn file(id: u64, path: &str, status: FileItemStatus) -> FileItem {
-        let relative = PathBuf::from(path.trim_start_matches(r"D:\"));
+        let relative = PathBuf::from(path.trim_start_matches("D:/"));
         FileItem { status, bytes_transferred: 25, ..FileItem::new(id, path.into(), PathBuf::new(), relative, 100) }
     }
 
     #[test]
     fn rows_say_what_happens_to_their_file() {
-        let verified = FileItem { dst_hash: Some("ab".into()), ..file(2, r"D:\Proje\b.zip", FileItemStatus::Completed) };
-        let failed = FileItem { error_message: Some("dolu".into()), ..file(4, r"D:\film.mkv", FileItemStatus::Failed) };
+        let verified = FileItem { dst_hash: Some("ab".into()), ..file(2, "D:/Proje/b.zip", FileItemStatus::Completed) };
+        let failed = FileItem { error_message: Some("dolu".into()), ..file(4, "D:/film.mkv", FileItemStatus::Failed) };
         let desk = desk(vec![
-            file(1, r"D:\Proje\a.txt", FileItemStatus::Copying),
+            file(1, "D:/Proje/a.txt", FileItemStatus::Copying),
             verified,
-            file(3, r"D:\Proje\c.rs", FileItemStatus::Completed),
+            file(3, "D:/Proje/c.rs", FileItemStatus::Completed),
             failed,
         ]);
         let rows: Vec<FileRow> = desk.rows().iter().map(|&row| file_row(&desk, row, &context("tr"))).collect();
@@ -1653,11 +1675,11 @@ mod tests {
     fn the_headline_says_what_waits_or_runs() {
         assert_eq!(list_headline(&Desk::default(), 0, "tr"), "Ne kopyalayalım?");
         assert_eq!(list_headline(&desk(vec![]), 0, "en"), "2 items ready");
-        let files = vec![file(1, r"D:\Proje\a.txt", FileItemStatus::Pending)];
+        let files = vec![file(1, "D:/Proje/a.txt", FileItemStatus::Pending)];
         assert_eq!(list_headline(&desk(files), 100, "tr"), "1 dosya hazır, 100.0 B");
 
         let mut transfer = CurrentTransferState { status: "transferring".into(), ..Default::default() };
-        transfer.stats.current_file_name = r"Proje\a.txt".into();
+        transfer.stats.current_file_name = "Proje/a.txt".into();
         assert_eq!(transfer_headline(&transfer, Stage::Running, false, "tr"), "a.txt");
         assert_eq!(transfer_headline(&transfer, Stage::Running, true, "tr"), "Cevabını bekliyor");
         transfer.stats.failed_files = 3;
@@ -1667,7 +1689,7 @@ mod tests {
     #[test]
     fn a_row_says_what_its_transfer_does() {
         let row = |phase, status: &str, change: &dyn Fn(&mut Glance)| {
-            let job = Job { sources: vec![r"E:\Part4".into(), r"E:\b".into()], destination: r"F:\Film".into(), ..Default::default() };
+            let job = Job { sources: vec!["E:/Part4".into(), "E:/b".into()], destination: "F:/Film".into(), ..Default::default() };
             let line = Listed { job: job.into(), phase, waits_for: Some("F:".into()), ..Listed::nothing() };
             let mut glance = Glance { status: status.into(), ..Default::default() };
             glance.stats.overall_percentage = 7.9;
@@ -1676,8 +1698,18 @@ mod tests {
         };
         let same = |_: &mut Glance| {};
         let waiting = row(Phase::Waiting, "scanning", &same);
-        assert_eq!((waiting.title.as_str(), waiting.route.as_str()), ("Part4 (+1)", r"E: → F:\Film"));
+        assert_eq!((waiting.title.as_str(), waiting.route.as_str()), ("Part4 (+1)", "E: → F:/Film"));
         assert_eq!((waiting.state, waiting.note.as_str()), (JobState::Waiting, "F: boşalınca başlar"));
+        let overlap = Listed {
+            job: Job { sources: vec!["/mnt/a/Part4".into()], destination: "/mnt/b/Film".into(), ..Default::default() }.into(),
+            phase: Phase::Waiting,
+            same_files: true,
+            from: Some("a".into()),
+            ..Listed::nothing()
+        };
+        assert_eq!(job_row(&overlap, &Glance::default(), "en").note.as_str(), "Waiting in the queue");
+        assert_eq!(job_row(&overlap, &Glance::default(), "en").route.as_str(), "a → /mnt/b/Film");
+        assert_eq!(waiting_note(None, true, "en"), same_files_text("en"));
         assert_eq!(row(Phase::Running, "transferring", &same).note, "%7, 0.0 MB/s");
         let verifying = row(Phase::Running, "transferring", &|g| g.phase = Some(crate::FilePhase::Verifying { percent: 31 }));
         assert_eq!(verifying.note, "Doğrulanıyor 31%");

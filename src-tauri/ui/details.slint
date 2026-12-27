@@ -122,6 +122,7 @@ export component DetailsWindow inherits Window {
     in property <bool> any-selected;
     in property <bool> all-selected;
     in property <bool> dropping;
+    in property <bool> drop-on-target: true;
 
     // Menu and properties of a file
     in property <bool> menu-on-row;
@@ -350,7 +351,7 @@ export component DetailsWindow inherits Window {
                             destination <=> root.destination;
                             can-start: root.can-start;
                             can-retry: root.can-retry;
-                            dropping: root.dropping;
+                            dropping: root.dropping && root.drop-on-target;
                             text-font: root.text-font;
                             target-placeholder: root.target-placeholder;
                             copy-text: root.copy-text;
@@ -402,6 +403,7 @@ export component DetailsWindow inherits Window {
                             any-selected: root.any-selected;
                             all-selected: root.all-selected;
                             dropping: root.dropping;
+                            drop-on-target: root.drop-on-target;
                             add-files => { root.command(MenuCommand.add-files); }
                             add-folder => { root.command(MenuCommand.add-folder); }
                             remove => { root.command(MenuCommand.remove); }
