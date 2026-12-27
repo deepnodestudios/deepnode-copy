@@ -42,9 +42,8 @@ use crate::screens::{self, Screen};
 use crate::settings::{self, Settings, Theme, TransferSettings, HASH_METHODS};
 use crate::texts::{self, counted, either, error_text, font_for, listed, mono_font, Strings};
 use crate::ui::{
-    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, JobRow, JobState, MenuCommand, Page, RowKind, RowState, Say,
-    Stage,
-    TransferFacts,
+    BarState, Choice, DetailsWindow, Dialog, FileFacts, FileKind, FileRow, JobRow, JobState, MenuCommand, Page,
+    Platform, RowKind, RowState, Say, Stage, TransferFacts,
 };
 use crate::{
     clipboard, dialog, log_engine, popup, signals, ui_thread, AppState, CurrentTransferState, Transfer,
@@ -153,6 +152,8 @@ pub struct Details {
     last_press: Cell<Option<(Instant, POINT)>>,
     #[cfg(unix)]
     last_press: Cell<Option<Instant>>,
+    #[cfg(unix)]
+    placement: popup::Placement,
 
     pub history: HistoryPage,
     about: About,
@@ -162,6 +163,7 @@ impl Details {
     pub fn new(app: AppHandle, state: AppState) -> Result<Rc<Self>, slint::PlatformError> {
         let window = DetailsWindow::new()?;
         window.set_mono_font(mono_font().into());
+        window.global::<Platform>().set_windows(cfg!(windows));
         window.global::<Say>().on_translate(|language, turkish, english| either(&language, &turkish, &english).into());
         let desk = Rc::new(RefCell::new(Desk::default()));
         let context = Rc::new(RowContext {
@@ -217,6 +219,8 @@ impl Details {
             asking_about: Cell::new(None),
             dropped: RefCell::default(),
             last_press: Cell::new(None),
+            #[cfg(unix)]
+            placement: popup::Placement::default(),
         });
         details.load_settings();
         Ok(details)
@@ -239,15 +243,23 @@ impl Details {
         }
         window.set_maximized(false);
         window.set_size(slint::LogicalSize::new(SIZE.0 as f32, SIZE.1 as f32));
+        #[cfg(unix)]
+        let needs_placement = !window.is_visible();
         if let Err(e) = self.window.show() {
             log_engine(&format!("the detailed window could not be shown: {e}"));
             return ui_thread::give_up();
         }
+        #[cfg(unix)]
+        let needs_placement = needs_placement && !self.placement.apply(window);
         window.set_minimized(false);
         self.timer.start(slint::TimerMode::Repeated, REFRESH, || with(Details::tick));
         // The Windows window exists once the event loop has seen the request.
-        slint::Timer::single_shot(Duration::ZERO, || {
+        slint::Timer::single_shot(Duration::ZERO, move || {
             with(|details| {
+                #[cfg(unix)]
+                if needs_placement && details.window.window().is_visible() {
+                    details.placement.apply(details.window.window());
+                }
                 details.bring_to_front();
                 signals::announce_takeover();
                 log_engine("detailed window opened");
@@ -265,6 +277,8 @@ impl Details {
     }
 
     pub fn hide(&self) {
+        #[cfg(unix)]
+        self.placement.remember(self.window.window());
         self.timer.stop();
         let _ = self.window.hide();
     }
@@ -1186,6 +1200,8 @@ impl Details {
             self.last_press.set(None);
             return self.toggle_maximized();
         }
+        #[cfg(unix)]
+        self.placement.note_drag();
         self.window.window().with_winit_window(|window| {
             let _ = window.drag_window();
         });
@@ -1198,6 +1214,8 @@ impl Details {
 
     fn shrink(&self) {
         let window = self.window.window();
+        // On unix `hide` inspects maximized state so a maximized window isn't remembered at (0, 0).
+        #[cfg(windows)]
         window.set_maximized(false);
         let position = window.position();
         screens::show_compact(&self.app, &self.state, Some((position.x, position.y)));

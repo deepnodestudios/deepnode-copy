@@ -13,6 +13,10 @@ export global Fonts {
     in property <string> mono: "Consolas";
 }
 
+export global Platform {
+    in property <bool> windows: true;
+}
+
 // A lucide icon: `outline` holds its paths, drawn on the usual 24 x 24 grid.
 export component Icon inherits Path {
     in property <string> outline;

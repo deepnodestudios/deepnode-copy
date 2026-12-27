@@ -12,7 +12,6 @@ use std::rc::Rc;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
 use slint::winit_030::{winit, WinitWindowAccessor};
 #[cfg(windows)]
 use slint::ComponentHandle;
@@ -600,8 +599,8 @@ pub fn centered_rect(logical: (f64, f64)) -> Option<RECT> {
     target_rect(Some((left, top)), logical)
 }
 
-/// The top-left corner of a window. On unix only its existence is asked for; the window manager
-/// places windows itself.
+/// The top-left corner of a window. On unix only its existence is asked for; `Placement` handles
+/// positioning after the window is shown.
 #[cfg(unix)]
 pub struct Rect {
     pub left: i32,
@@ -616,6 +615,98 @@ pub fn target_rect(_anchor: Option<(i32, i32)>, _logical: (f64, f64)) -> Option<
 #[cfg(unix)]
 pub fn centered_rect(_logical: (f64, f64)) -> Option<Rect> {
     None
+}
+
+/// Places a frameless window in the middle of the monitor on unix when it is first shown, and puts
+/// it back where the user moved it if it is hidden and shown again during the same run.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct Placement {
+    placed_at: std::cell::Cell<Option<(i32, i32)>>,
+    moved_to: std::cell::Cell<Option<(i32, i32)>>,
+    dragged: std::cell::Cell<bool>,
+}
+
+#[cfg(unix)]
+impl Placement {
+    /// Call right after `show()` when the window was not on screen before. Returns `false` if the
+    /// native window does not exist yet (or has no size yet) so the caller can try once more.
+    pub fn apply(&self, window: &slint::Window) -> bool {
+        enum Outcome {
+            Retry,
+            Skip,
+            Placed((i32, i32)),
+        }
+        let moved_to = self.moved_to.get();
+        let outcome = window.with_winit_window(|window| {
+            let target = match moved_to {
+                Some((x, y)) => winit::dpi::PhysicalPosition::new(x, y),
+                None => {
+                    let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) else {
+                        return Outcome::Skip;
+                    };
+                    let size = window.outer_size();
+                    if size.width == 0 || size.height == 0 {
+                        return Outcome::Retry;
+                    }
+                    let screen = monitor.size();
+                    if screen.width == 0 || screen.height == 0 {
+                        return Outcome::Skip;
+                    }
+                    center_position(monitor.position(), screen, size)
+                }
+            };
+            window.set_outer_position(target);
+            Outcome::Placed((target.x, target.y))
+        });
+        match outcome {
+            Some(Outcome::Placed(at)) => {
+                self.placed_at.set(Some(at));
+                true
+            }
+            Some(Outcome::Skip) => {
+                self.placed_at.set(None);
+                true
+            }
+            Some(Outcome::Retry) | None => false,
+        }
+    }
+
+    /// Notes that the user dragged the window, in case no monitor was known when it first opened.
+    pub fn note_drag(&self) {
+        self.dragged.set(true);
+    }
+
+    /// Call right before `hide()`, while the native window still knows where it sits.
+    pub fn remember(&self, window: &slint::Window) {
+        if !window.is_visible() {
+            return;
+        }
+        let pos = window
+            .with_winit_window(|window| {
+                let normal = !window.is_minimized().unwrap_or(false) && !window.is_maximized();
+                normal.then(|| window.outer_position().ok()).flatten()
+            })
+            .flatten();
+        let Some(pos) = pos else { return };
+        let at = (pos.x, pos.y);
+        if self.placed_at.get().is_some_and(|placed| placed != at)
+            || (self.placed_at.get().is_none() && self.dragged.get())
+        {
+            self.moved_to.set(Some(at));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn center_position(
+    origin: winit::dpi::PhysicalPosition<i32>,
+    screen: winit::dpi::PhysicalSize<u32>,
+    window: winit::dpi::PhysicalSize<u32>,
+) -> winit::dpi::PhysicalPosition<i32> {
+    let x = origin.x.saturating_add((screen.width.saturating_sub(window.width) / 2) as i32);
+    let y = origin.y.saturating_add((screen.height.saturating_sub(window.height) / 2) as i32);
+    winit::dpi::PhysicalPosition::new(x, y)
 }
 
 /// Shifts, never flips, a window that would leave the work area (the screen without taskbar).
@@ -648,5 +739,22 @@ mod tests {
         let work = RECT { left: 0, top: 0, right: 500, bottom: 200 };
         let r = fit(work, POINT { x: 100, y: 100 }, (600, 275));
         assert_eq!((r.left, r.top), (0, 0));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn window_centers_on_its_monitor_and_stays_inside_small_ones() {
+        let pos = |ox, oy, sw, sh, ww, wh| {
+            let p = center_position(PhysicalPosition::new(ox, oy), PhysicalSize::new(sw, sh), PhysicalSize::new(ww, wh));
+            (p.x, p.y)
+        };
+        assert_eq!(pos(0, 0, 1920, 1080, 560, 150), (680, 465));
+        assert_eq!(pos(-1920, 0, 1920, 1080, 1120, 300), (-1520, 390));
+        assert_eq!(pos(100, 50, 400, 200, 560, 300), (100, 50));
     }
 }

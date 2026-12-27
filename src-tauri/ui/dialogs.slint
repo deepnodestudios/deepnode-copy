@@ -1,7 +1,7 @@
 // What the large window shows on top of its pages: the menu of the file list and the properties of
 // a file.
 
-import { Button, Dir, Icon, StrongButton } from "common.slint";
+import { Button, Dir, Icon, Platform, StrongButton } from "common.slint";
 import { Icons } from "icons.slint";
 import { Look } from "look.slint";
 import { RowState } from "queue.slint";
@@ -273,7 +273,7 @@ export component FileProperties inherits Rectangle {
             Button {
                 x: Dir.x(parent.width - close.width - self.width - 8px, self.width, parent.width);
                 height: 34px;
-                text: Say.t("Gezginde Göster", "Show in Explorer");
+                text: Platform.windows ? Say.t("Gezginde Göster", "Show in Explorer") : Say.t("Klasörde Göster", "Show in Folder");
                 outline: Icons.folder-open;
                 clicked => { root.show-in-folder(); }
             }

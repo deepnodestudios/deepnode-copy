@@ -89,6 +89,8 @@ pub struct Follower {
     /// Where the pointer is on the window, as the window itself is told.
     #[cfg(unix)]
     pointer_at: Cell<Option<(i32, i32)>>,
+    #[cfg(unix)]
+    placement: popup::Placement,
 }
 
 impl Follower {
@@ -109,6 +111,8 @@ impl Follower {
             resting_at: Cell::new(None),
             #[cfg(unix)]
             pointer_at: Cell::new(None),
+            #[cfg(unix)]
+            placement: popup::Placement::default(),
         })
     }
 
@@ -143,17 +147,25 @@ impl Follower {
         if let Some(target) = popup::target_rect(at, size) {
             self.window.window().set_position(slint::PhysicalPosition::new(target.left, target.top));
         }
+        #[cfg(unix)]
+        let needs_placement = !self.window.window().is_visible();
         if let Err(e) = self.window.show() {
             log_engine(&format!("copy window could not be shown: {e}"));
             return ui_thread::give_up();
         }
+        #[cfg(unix)]
+        let needs_placement = needs_placement && !self.placement.apply(self.window.window());
         self.window.window().set_minimized(false);
         self.timer.start(slint::TimerMode::Repeated, REFRESH, || {
             ui_thread::with(|windows| windows.copy.tick());
         });
         // The Windows window exists once the event loop has seen the request.
-        slint::Timer::single_shot(Duration::ZERO, || {
+        slint::Timer::single_shot(Duration::ZERO, move || {
             ui_thread::with(|windows| {
+                #[cfg(unix)]
+                if needs_placement && windows.copy.window.window().is_visible() {
+                    windows.copy.placement.apply(windows.copy.window.window());
+                }
                 windows.copy.take_foreground();
                 signals::announce_takeover();
                 windows.hide_details();
@@ -163,6 +175,8 @@ impl Follower {
     }
 
     pub fn hide(&self) {
+        #[cfg(unix)]
+        self.placement.remember(self.window.window());
         self.timer.stop();
         let _ = self.window.hide();
         self.window.set_opening_details(false);
@@ -415,6 +429,8 @@ fn connect(window: &CopyWindow, app: &AppHandle, state: &AppState) {
     window.on_drag({
         let window = window.as_weak();
         move || {
+            #[cfg(unix)]
+            ui_thread::with(|windows| windows.copy.placement.note_drag());
             if let Some(window) = window.upgrade() {
                 window.window().with_winit_window(|window| {
                     let _ = window.drag_window();

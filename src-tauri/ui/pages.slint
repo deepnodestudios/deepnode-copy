@@ -1,6 +1,6 @@
 // The settings. The first group is on the main screen as well, where a transfer is prepared.
 
-import { Button, CheckBox, Dir } from "common.slint";
+import { Button, CheckBox, Dir, Platform } from "common.slint";
 import { Look } from "look.slint";
 import { AboutTexts, UpdateStep, Version } from "version.slint";
 import { Choice, Label, Line, Say, ScrollArea, Select, Setting } from "widgets.slint";
@@ -148,7 +148,9 @@ export component SettingsPage inherits Rectangle {
                 }
                 Option {
                     text: "Direct I/O";
-                    hint: Say.t("Windows önbelleğini atlar. Hızlı SSD'lerde işe yarar.", "Goes past the cache of Windows. Helps with fast SSDs.");
+                    hint: Platform.windows
+                        ? Say.t("Windows önbelleğini atlar. Hızlı SSD'lerde işe yarar.", "Goes past the cache of Windows. Helps with fast SSDs.")
+                        : Say.t("Sistemin önbelleğini atlar. Hızlı SSD'lerde işe yarar.", "Goes past the cache of the system. Helps with fast SSDs.");
                     checked: root.direct-io;
                     toggled => { root.direct-io-toggled(); }
                 }
@@ -196,7 +198,7 @@ export component SettingsPage inherits Rectangle {
                     Select {
                         label: Say.t("Renkler", "Colours");
                         choices: [
-                            { text: Say.t("Windows gibi", "Like Windows"), font: "" },
+                            { text: Platform.windows ? Say.t("Windows gibi", "Like Windows") : Say.t("Sistemle aynı", "Like the system"), font: "" },
                             { text: Say.t("Koyu", "Dark"), font: "" },
                             { text: Say.t("Açık", "Light"), font: "" },
                         ];
