@@ -102,6 +102,11 @@ impl FileCopier {
         if std::fs::symlink_metadata(src_path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
             return copy_symlink(src_path, dst_path);
         }
+        // Opening a pipe would wait for a writer for ever.
+        #[cfg(unix)]
+        if std::fs::metadata(src_path).is_ok_and(|m| !m.is_file()) {
+            return Err(TransferError::InvalidPath(format!("Not a regular file: {:?}", src_path)));
+        }
 
         let topology = DiskDetector::analyze(src_path, dst_path);
 

@@ -116,7 +116,7 @@ impl FileScanner {
                     StarPathResolution::FileList(files_in_list) => {
                         for item_path in files_in_list {
                             let path = sanitize_path(&item_path);
-                            if !path.exists() {
+                            if !source_exists(&path) {
                                 return Err(crate::error::TransferError::Io(format!(
                                     "Source file in list not found: {:?}", path
                                 )));
@@ -235,9 +235,10 @@ impl FileScanner {
                 })?;
                 let entry_path = entry.path();
                 // Links inside the tree are copied as links; walkdir never follows them,
-                // so even a loop cannot draw the scan in.
+                // so even a loop cannot draw the scan in. Pipes, sockets and devices are listed as
+                // well: the copier refuses them, and the user sees what was left out.
                 #[cfg(unix)]
-                if entry.file_type().is_symlink() {
+                if !entry.file_type().is_file() && !entry.file_type().is_dir() {
                     if let Ok(rel) = entry_path.strip_prefix(&clean_src) {
                         let rel_with_dir = std::path::Path::new(dir_name).join(rel);
                         items.push(FileItem::new(

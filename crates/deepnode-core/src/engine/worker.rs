@@ -233,7 +233,8 @@ impl FileWorker {
                 problems.join("; ")
             ));
         }
-        let arrived = std::fs::metadata(&item.dst_path).map(|m| m.len());
+        // Of a link the link itself has to be there, not what it leads to.
+        let arrived = std::fs::symlink_metadata(&item.dst_path).map(|m| m.len());
         if !arrived.is_ok_and(|size| item.size == 0 || size == item.size) {
             error!("Move failed: destination file missing or truncated ({:?})", item.dst_path);
             return Err("Destination file missing or size mismatch after move".to_string());

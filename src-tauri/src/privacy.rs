@@ -47,14 +47,18 @@ fn scrub_value(value: &mut Value) {
     }
 }
 
-/// Replaces every absolute Windows path (drive, UNC, `\\?\`) with a placeholder. File names may
+/// Replaces every absolute path (drive, UNC, `\\?\`, on unix also `/home/...`) with a placeholder. File names may
 /// contain spaces, so where the end is unclear too much is removed rather than too little.
 pub fn strip_paths(text: &str) -> String {
+    strip(text, cfg!(unix))
+}
+
+fn strip(text: &str, unix: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        match path_body(&chars, i) {
+        match path_body(&chars, i, unix) {
             Some(body) => {
                 out.push_str(PLACEHOLDER);
                 let quote = i.checked_sub(1).map(|p| chars[p]).filter(|c| matches!(c, '\'' | '`'));
@@ -70,11 +74,16 @@ pub fn strip_paths(text: &str) -> String {
 }
 
 /// Returns where the rest of a path continues when one starts at `i`.
-fn path_body(chars: &[char], i: usize) -> Option<usize> {
+fn path_body(chars: &[char], i: usize, unix: bool) -> Option<usize> {
     if i > 0 && chars[i - 1].is_alphanumeric() {
         return None; // inside a word, such as the "s:/" of "https://"
     }
     let at = |n: usize| chars.get(i + n).copied().unwrap_or(' ');
+    // Not the slashes of "https://", nor one between two words.
+    let begins = i == 0 || !matches!(chars[i - 1], ':' | '/' | '.' | '>') || (chars[i - 1] == '/' && i > 2 && chars[i - 3] == ':' && chars[..i - 3].ends_with(&['f', 'i', 'l', 'e']));
+    if unix && at(0) == '/' && begins && !at(1).is_whitespace() && at(1) != '/' {
+        return Some(i + 1);
+    }
     if at(0).is_ascii_alphabetic() && at(1) == ':' && matches!(at(2), '\\' | '/') {
         return Some(i + 3);
     }
@@ -119,6 +128,21 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(strip_paths(&input), expected, "input: {input}");
         }
+    }
+
+    #[test]
+    fn unix_paths_are_removed_there() {
+        for (input, expected) in [
+            ("cannot open /home/ayşe/gizli dosya.txt: Permission denied", "cannot open <path>: Permission denied"),
+            ("Verification failed for \"/Users/ayşe/Belgeler/maaş.xlsx\": mismatch", "Verification failed for \"<path>\": mismatch"),
+            ("[\"/a b\", \"/mnt/disk/.x\"]", "[\"<path>\", \"<path>\"]"),
+            ("path=/media/usb/a.txt (os error 5)", "path=<path> (os error 5)"),
+            ("opened file:///home/ali/x.txt", "opened file://<path>"),
+            ("see https://deepnodestudios.net/a, 3/4 done, and/or", "see https://deepnodestudios.net/a, 3/4 done, and/or"),
+        ] {
+            assert_eq!(strip(input, true), expected, "input: {input}");
+        }
+        assert_eq!(strip("/S /R", false), "/S /R", "options of Windows programs are no paths");
     }
 
     #[test]

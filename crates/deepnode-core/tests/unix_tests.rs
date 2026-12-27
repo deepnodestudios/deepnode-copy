@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use deepnode_core::conflict::policy::ConflictPolicy;
-use deepnode_core::engine::config::{TransferConfig, VerifyMode};
+use deepnode_core::engine::config::{TransferConfig, TransferMode, VerifyMode};
 use deepnode_core::engine::coordinator::TransferCoordinator;
 use deepnode_core::engine::item::FileItem;
 use deepnode_core::engine::scanner::{FileScanner, FolderPlan};
@@ -163,4 +163,28 @@ fn paths_on_one_disk_share_their_medium() {
     let missing = dir.path().join("not/there/yet.bin");
     assert_eq!(DiskDetector::medium(&missing), medium_a);
     assert!(medium_a.may_be_same(&DiskDetector::medium(&b)));
+}
+
+/// A link that leads nowhere arrives, and a move takes the original away. A pipe is reported.
+#[tokio::test]
+async fn links_move_and_pipes_are_refused() {
+    let dir = tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join(" name "), b"x").unwrap();
+    std::os::unix::fs::symlink("nowhere", tree.join("link")).unwrap();
+    let pipe = std::ffi::CString::new(tree.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+
+    let sources = [tree.to_string_lossy().into_owned()];
+    let (items, plan) = FileScanner::scan_with_folders(&sources, &out).unwrap();
+    assert_eq!(items.len(), 3);
+    let config = TransferConfig { mode: TransferMode::Move, conflict_policy: ConflictPolicy::OverwriteAll, ..Default::default() };
+    let stats = run(config, items, Some(plan)).await;
+
+    assert_eq!((stats.completed_files, stats.failed_files), (2, 1));
+    assert_eq!(std::fs::read_link(out.join("tree/link")).unwrap().to_str(), Some("nowhere"));
+    assert_eq!(std::fs::read(out.join("tree/ name ")).unwrap(), b"x");
+    assert!(!tree.join(" name ").exists() && std::fs::symlink_metadata(tree.join("link")).is_err());
 }

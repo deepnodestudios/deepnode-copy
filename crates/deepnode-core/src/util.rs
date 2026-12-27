@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 /// while strictly preserving legal NTFS filename characters (such as apostrophes
 /// and leading/trailing spaces inside quotes).
 pub fn clean_path_str(s: &str) -> String {
+    // Spaces and quotes at the ends belong to the name there, and the shell has removed its own.
+    if cfg!(unix) {
+        return s.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']).to_string();
+    }
     let mut trimmed = s.trim();
     // Strip UTF-8 / UTF-16 BOM if present
     trimmed = trimmed.trim_start_matches('\u{feff}').trim_start_matches('\u{fffe}');
@@ -259,6 +263,13 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn unix_names_keep_their_ends() {
+        assert_eq!(clean_path_str("/data/ a \n"), "/data/ a ");
+        assert_eq!(clean_path_str("'quoted'"), "'quoted'");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn unix_names_have_no_reserved_words() {
         assert!(!is_reserved_or_device_path("CON"));
         assert!(!is_reserved_or_device_path("/data/NUL.txt"));
@@ -275,6 +286,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn test_clean_path_str_preserves_spaces_and_quotes() {
         // Enclosed in quotes with leading/trailing spaces inside: should preserve internal spaces
         assert_eq!(clean_path_str(r#""C:\folder\ file with spaces.txt ""#), r"C:\folder\ file with spaces.txt ");
