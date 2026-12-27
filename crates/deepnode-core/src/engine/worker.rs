@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info, warn};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{DeleteFileW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
 
 use crate::engine::config::{TransferConfig, TransferMode, VerifyMode};
@@ -28,6 +30,7 @@ use crate::hash::hasher::MultiHasher;
 use crate::hash::verifier::HashVerifier;
 use crate::io::copier::FileCopier;
 use crate::io::disk::DiskDetector;
+#[cfg(windows)]
 use crate::io::win32_file::Win32FileHandle;
 use crate::metadata::acl::SecurityAcl;
 use crate::metadata::ads::AdsManager;
@@ -358,6 +361,7 @@ fn explain_error(err: TransferError, file_size: u64) -> TransferError {
     }
 }
 
+#[cfg(windows)]
 fn delete_source_after_move(src_path: &Path) -> std::io::Result<()> {
     if !src_path.exists() {
         return Ok(());
@@ -379,6 +383,16 @@ fn delete_source_after_move(src_path: &Path) -> std::io::Result<()> {
             })
         }
     })
+}
+
+/// Deleting depends on the directory, not on the file's bits; a link is removed as a
+/// link, even when its target is gone.
+#[cfg(unix)]
+fn delete_source_after_move(src_path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(src_path).is_err() {
+        return Ok(());
+    }
+    std::fs::remove_file(src_path)
 }
 
 struct Job {
@@ -436,7 +450,12 @@ impl SideBySide {
     }
 
     fn pace(&mut self, item: &FileItem) -> Pace {
-        let volume = |path: &Path| path.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+        let volume = |path: &Path| -> Option<String> {
+            #[cfg(windows)]
+            { path.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase()) }
+            #[cfg(unix)]
+            { Some(format!("{:?}", DiskDetector::medium(path))) }
+        };
         *self.paces.entry((volume(&item.src_path), volume(&item.dst_path))).or_insert_with(|| {
             let solid = DiskDetector::is_solid_state(&item.src_path) && DiskDetector::is_solid_state(&item.dst_path);
             if solid { SOLID_STATE } else { OTHER_DISKS }
@@ -494,7 +513,11 @@ impl Drop for SideBySide {
 }
 
 fn key(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+    // Windows ignores the case of names and treats both separators alike; unix does neither.
+    #[cfg(windows)]
+    { path.to_string_lossy().replace('/', "\\").to_lowercase() }
+    #[cfg(unix)]
+    { path.to_string_lossy().into_owned() }
 }
 
 #[cfg(test)]

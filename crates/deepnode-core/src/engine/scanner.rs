@@ -141,7 +141,7 @@ impl FileScanner {
             }
 
             let path = sanitize_path(&clean_src);
-            if !path.exists() {
+            if !source_exists(&path) {
                 return Err(crate::error::TransferError::Io(format!(
                     "Source path does not exist: {:?}", path
                 )));
@@ -160,10 +160,32 @@ impl FileScanner {
         id_counter: &mut u64,
     ) -> Result<()> {
         let clean_src = sanitize_path(src);
-        if !clean_src.exists() {
+        if !source_exists(&clean_src) {
             return Err(crate::error::TransferError::Io(format!(
                 "Source path does not exist: {:?}", clean_src
             )));
+        }
+
+        // A link is one item of its own, even a dangling one: size 0, copied as a link.
+        #[cfg(unix)]
+        if std::fs::symlink_metadata(&clean_src).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            let filename = clean_src.file_name().unwrap_or_default();
+            let dst_file = destination.join(filename);
+            if same_path(&dst_file, &clean_src) {
+                return Err(crate::error::TransferError::InvalidPath(format!(
+                    "Kaynak ve hedef aynı dosya: {:?}",
+                    clean_src
+                )));
+            }
+            items.push(FileItem::new(
+                *id_counter,
+                clean_src.clone(),
+                dst_file,
+                PathBuf::from(filename),
+                0,
+            ));
+            *id_counter += 1;
+            return Ok(());
         }
 
         if clean_src.is_file() {
@@ -212,6 +234,23 @@ impl FileScanner {
                     ))
                 })?;
                 let entry_path = entry.path();
+                // Links inside the tree are copied as links; walkdir never follows them,
+                // so even a loop cannot draw the scan in.
+                #[cfg(unix)]
+                if entry.file_type().is_symlink() {
+                    if let Ok(rel) = entry_path.strip_prefix(&clean_src) {
+                        let rel_with_dir = std::path::Path::new(dir_name).join(rel);
+                        items.push(FileItem::new(
+                            *id_counter,
+                            entry_path.to_path_buf(),
+                            destination.join(&rel_with_dir),
+                            rel_with_dir,
+                            0,
+                        ));
+                        *id_counter += 1;
+                    }
+                    continue;
+                }
                 if entry_path.is_file() {
                     if let Ok(rel) = entry_path.strip_prefix(&clean_src) {
                         let rel_with_dir = std::path::Path::new(dir_name).join(rel);
@@ -249,6 +288,15 @@ impl FileScanner {
     }
 }
 
+/// A dangling link still exists as a link on unix; Windows keeps its plain check.
+fn source_exists(path: &Path) -> bool {
+    #[cfg(unix)]
+    { std::fs::symlink_metadata(path).is_ok() }
+    #[cfg(windows)]
+    { path.exists() }
+}
+
+#[cfg(windows)]
 fn normalize_for_compare(path: &Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -267,6 +315,23 @@ fn normalize_for_compare(path: &Path) -> String {
     s
 }
 
+/// Unix names are case-sensitive and only '/' separates; the root itself stays "/".
+#[cfg(unix)]
+fn normalize_for_compare(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut s = absolute.to_string_lossy().into_owned();
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     normalize_for_compare(a) == normalize_for_compare(b)
 }
@@ -274,5 +339,5 @@ fn same_path(a: &Path, b: &Path) -> bool {
 fn is_same_or_within(child: &Path, parent: &Path) -> bool {
     let child = normalize_for_compare(child);
     let parent = normalize_for_compare(parent);
-    child == parent || child.starts_with(&format!("{}\\", parent))
+    child == parent || child.starts_with(&format!("{}{}", parent, std::path::MAIN_SEPARATOR))
 }

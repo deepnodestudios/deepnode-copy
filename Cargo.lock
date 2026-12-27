@@ -1478,6 +1478,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "hex",
+ "libc",
  "md-5",
  "parking_lot",
  "serde",
@@ -1491,6 +1492,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows 0.58.0",
+ "xattr",
  "xxhash-rust",
 ]
 

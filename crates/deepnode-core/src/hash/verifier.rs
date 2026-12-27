@@ -1,10 +1,12 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
+use std::io::{BufRead, BufReader};
+use std::io::Write;
 use std::path::Path;
 use crate::error::{Result, TransferError};
 use crate::hash::hasher::{HashAlgorithm, MultiHasher};
 use crate::io::buffer::AlignedBuffer;
-use crate::io::win32_file::Win32FileHandle;
+use crate::io::FileHandle;
 
 const MB: u64 = 1024 * 1024;
 
@@ -23,7 +25,7 @@ impl HashVerifier {
         bypass_cache: bool,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<String> {
-        let file = Win32FileHandle::open_read(path, bypass_cache, false)?;
+        let file = FileHandle::open_read(path, bypass_cache, false)?;
         let file_size = file.get_size()?;
         let mut hasher = MultiHasher::new(algo);
         // Several files are read back at the same time when they are not large.
@@ -108,6 +110,7 @@ impl HashVerifier {
     }
 
     /// Writes checksum to NTFS Alternate Data Stream (ADS): `<filename>:DeepNodeHash`
+    #[cfg(windows)]
     pub fn write_hash_to_ads(path: &Path, _algo: HashAlgorithm, hash_val: &str) -> std::io::Result<()> {
         let ads_path_str = format!("{}:DeepNodeHash", path.to_string_lossy());
         let mut f = File::create(Path::new(&ads_path_str))?;
@@ -117,6 +120,7 @@ impl HashVerifier {
 
     /// Reads checksum from NTFS Alternate Data Stream (ADS): `<filename>:DeepNodeHash`.
     /// Handles both raw checksums and legacy `Algorithm:hash` formats, returning the clean hash string.
+    #[cfg(windows)]
     pub fn read_hash_from_ads(path: &Path) -> std::io::Result<Option<String>> {
         let ads_path_str = format!("{}:DeepNodeHash", path.to_string_lossy());
         let p = Path::new(&ads_path_str);
@@ -138,6 +142,34 @@ impl HashVerifier {
         }
     }
 
+    /// The checksum travels in a user extended attribute on unix.
+    #[cfg(unix)]
+    pub fn write_hash_to_ads(path: &Path, _algo: HashAlgorithm, hash_val: &str) -> std::io::Result<()> {
+        xattr::set(path, "user.deepnodehash", format!("{}\n", hash_val.trim()).as_bytes())
+    }
+
+    /// Reads the checksum attribute; both raw checksums and legacy `Algorithm:hash`
+    /// formats are understood.
+    #[cfg(unix)]
+    pub fn read_hash_from_ads(path: &Path) -> std::io::Result<Option<String>> {
+        let value = match xattr::get(path, "user.deepnodehash") {
+            Ok(value) => value,
+            Err(e) if e.raw_os_error().is_some_and(|c| c == libc::ENOTSUP || c == libc::EOPNOTSUPP) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(value) = value else { return Ok(None) };
+        let text = String::from_utf8_lossy(&value);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some((_, hash_part)) = trimmed.split_once(':') {
+            Ok(Some(hash_part.trim().to_string()))
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+
     /// Exports a `.hash`, `.md5`, or `.sha256` checksum manifest file.
     /// Preserves relative paths for subdirectories to prevent file name collisions.
     pub fn export_checksum_manifest(
@@ -147,12 +179,16 @@ impl HashVerifier {
         let base_dir = output_file.parent().unwrap_or(Path::new("."));
         let mut f = File::create(output_file)?;
         for (file_path, hash) in records {
+            // '\' separates only on Windows; elsewhere it belongs to the file name.
+            let portable = |s: std::borrow::Cow<'_, str>| {
+                if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
+            };
             let rel_str = if let Ok(rel) = file_path.strip_prefix(base_dir) {
-                rel.to_string_lossy().replace('\\', "/")
+                portable(rel.to_string_lossy())
             } else if let Some(fname) = file_path.file_name() {
                 fname.to_string_lossy().to_string()
             } else {
-                file_path.to_string_lossy().replace('\\', "/")
+                portable(file_path.to_string_lossy())
             };
             writeln!(f, "{} *{}", hash, rel_str)?;
         }

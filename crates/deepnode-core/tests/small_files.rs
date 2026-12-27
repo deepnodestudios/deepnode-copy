@@ -144,6 +144,7 @@ fn an_existing_file_is_skipped_also_when_it_arrived_just_now() {
 }
 
 #[test]
+#[cfg(windows)]
 fn one_locked_file_does_not_stop_the_others() {
     use std::os::windows::fs::OpenOptionsExt;
     let mut setup = Setup::new();

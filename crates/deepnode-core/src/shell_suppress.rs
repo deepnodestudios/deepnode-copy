@@ -1,20 +1,26 @@
 //! Cross-process switch that stops the Explorer CopyHook from intercepting the
 //! "Explorer" action the user explicitly chose in DeepNode's popup.
 
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, SetEvent, WaitForSingleObject,
     SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 
+#[cfg(windows)]
 const EVENT_NAME: windows::core::PCWSTR = w!("Local\\DeepNodeCopy_SuppressCopyHook");
 
 /// Keeps the suppression event alive and signaled for its lifetime.
+#[cfg(windows)]
 pub struct CopyHookSuppression {
     handle: HANDLE,
 }
 
+#[cfg(windows)]
 impl CopyHookSuppression {
     pub fn activate() -> Option<Self> {
         unsafe {
@@ -25,6 +31,7 @@ impl CopyHookSuppression {
     }
 }
 
+#[cfg(windows)]
 impl Drop for CopyHookSuppression {
     fn drop(&mut self) {
         unsafe {
@@ -35,6 +42,7 @@ impl Drop for CopyHookSuppression {
 }
 
 /// True while this session has an explicit Explorer operation in flight.
+#[cfg(windows)]
 pub fn copy_hooks_suppressed() -> bool {
     unsafe {
         // SYNCHRONIZE (0x00100000): wait-only access to the cross-process event.
@@ -49,7 +57,24 @@ pub fn copy_hooks_suppressed() -> bool {
     }
 }
 
-#[cfg(test)]
+/// There is no Explorer CopyHook outside Windows; the stand-in keeps the same calls
+/// working and never suppresses anything.
+#[cfg(unix)]
+pub struct CopyHookSuppression;
+
+#[cfg(unix)]
+impl CopyHookSuppression {
+    pub fn activate() -> Option<Self> {
+        Some(Self)
+    }
+}
+
+#[cfg(unix)]
+pub fn copy_hooks_suppressed() -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

@@ -16,9 +16,12 @@ use crate::engine::worker::{update_speed, End, FileWorker, Finished, Live, SideB
 use crate::error::{Result, TransferError};
 use crate::hash::verifier::HashVerifier;
 use crate::io::copier::FileCopier;
+#[cfg(windows)]
 use crate::io::win32_file::Win32FileHandle;
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
+#[cfg(windows)]
 fn available_space_for_path(path: &Path) -> Option<u64> {
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
@@ -47,6 +50,21 @@ fn available_space_for_path(path: &Path) -> Option<u64> {
     Some(free_to_caller)
 }
 
+#[cfg(unix)]
+fn available_space_for_path(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let existing = crate::io::disk::unix::nearest_existing(path)?;
+    let cpath = CString::new(existing.as_os_str().as_bytes()).ok()?;
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut info) } != 0 {
+        return None;
+    }
+    // Blocks available to an unprivileged caller, in fragment units.
+    Some(info.f_bavail as u64 * info.f_frsize as u64)
+}
+
 /// Space the transfer needs at most, given what is already at the destination. Only consulted
 /// when the plain total does not fit: files a policy will skip must not block the rest.
 fn required_space(items: &[FileItem], policy: ConflictPolicy, renames_on_volume: bool) -> u64 {
@@ -73,6 +91,7 @@ fn required_space(items: &[FileItem], policy: ConflictPolicy, renames_on_volume:
 }
 
 /// True when both paths name the same drive letter or network share.
+#[cfg(windows)]
 fn same_volume(a: &Path, b: &Path) -> bool {
     use std::path::{Component, Prefix};
     let key = |p: &Path| match p.components().next() {
@@ -90,6 +109,19 @@ fn same_volume(a: &Path, b: &Path) -> bool {
         _ => None,
     };
     matches!((key(a), key(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// True when both paths lie on the same mounted file system. A target that does not
+/// exist yet is judged by its nearest existing parent.
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| {
+        crate::io::disk::unix::nearest_existing(p)
+            .and_then(|existing| std::fs::metadata(existing).ok())
+            .map(|m| m.dev())
+    };
+    matches!((dev(a), dev(b)), (Some(x), Some(y)) if x == y)
 }
 
 pub struct TransferCoordinator {
@@ -736,6 +768,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn required_space_is_zero_for_moves_inside_a_volume() {
         let items = vec![item(1, PathBuf::from(r"C:\a\x"), PathBuf::from(r"c:\b\x"), 500)];
         assert_eq!(required_space(&items, ConflictPolicy::AskUser, true), 0);
@@ -743,6 +776,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn same_volume_compares_drives_and_shares() {
         assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b")));
         assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));

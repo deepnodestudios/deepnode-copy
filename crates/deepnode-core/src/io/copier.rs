@@ -5,6 +5,8 @@ use crate::error::{Result, TransferError};
 use crate::hash::hasher::MultiHasher;
 use crate::io::buffer::AlignedBufferPool;
 use crate::io::disk::{DiskDetector, DiskTopology};
+use crate::io::FileHandle;
+#[cfg(windows)]
 use crate::io::win32_file::Win32FileHandle;
 
 pub struct CopyProgress {
@@ -95,6 +97,12 @@ impl FileCopier {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
+        // A link is copied as a link, never followed: it may point anywhere, even in a loop.
+        #[cfg(unix)]
+        if std::fs::symlink_metadata(src_path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return copy_symlink(src_path, dst_path);
+        }
+
         let topology = DiskDetector::analyze(src_path, dst_path);
 
         // Pre-query source size to decide on Direct I/O qualification
@@ -102,12 +110,12 @@ impl FileCopier {
         let use_direct_io = self.direct_io && probe_size >= DIRECT_IO_MIN_SIZE;
 
         let (src_file, src_is_direct) = if use_direct_io {
-            match Win32FileHandle::open_read(src_path, true, false) {
+            match FileHandle::open_read(src_path, true, false) {
                 Ok(h) => (h, true),
-                Err(_) => (Win32FileHandle::open_read(src_path, false, false)?, false),
+                Err(_) => (FileHandle::open_read(src_path, false, false)?, false),
             }
         } else {
-            (Win32FileHandle::open_read(src_path, false, false)?, false)
+            (FileHandle::open_read(src_path, false, false)?, false)
         };
         let total_size = src_file.get_size()?;
 
@@ -116,7 +124,10 @@ impl FileCopier {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // If destination exists, clear any read-only attribute so the final atomic replace succeeds
+        // If destination exists, clear any read-only attribute so the final atomic replace succeeds.
+        // Only Windows needs this: on unix a rename depends on the directory, not the file's bits,
+        // and changing them here would alter the existing target even when the copy is cancelled.
+        #[cfg(windows)]
         if dst_path.exists() {
             if let Ok(metadata) = std::fs::metadata(dst_path) {
                 let mut perms = metadata.permissions();
@@ -130,12 +141,12 @@ impl FileCopier {
         let temp_path = partial_path(dst_path);
 
         let (dst_file, dst_is_direct) = if src_is_direct {
-            match Win32FileHandle::open_write(&temp_path, true, true, false) {
+            match FileHandle::open_write(&temp_path, true, true, false) {
                 Ok(h) => (h, true),
-                Err(_) => (Win32FileHandle::open_write(&temp_path, true, false, false)?, false),
+                Err(_) => (FileHandle::open_write(&temp_path, true, false, false)?, false),
             }
         } else {
-            (Win32FileHandle::open_write(&temp_path, true, false, false)?, false)
+            (FileHandle::open_write(&temp_path, true, false, false)?, false)
         };
 
         if total_size > 0 {
@@ -285,7 +296,7 @@ impl FileCopier {
 }
 
 /// Generates a unique temporary sibling path on the destination volume so the final
-/// MoveFileExW replacement is a same-volume, atomic metadata operation.
+/// replacement is a same-volume, atomic metadata operation.
 fn partial_path(dst_path: &Path) -> PathBuf {
     let seq = PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = format!(".dnpart-{}-{}.tmp", std::process::id(), seq);
@@ -295,8 +306,28 @@ fn partial_path(dst_path: &Path) -> PathBuf {
     }
 }
 
+/// Copies a symbolic link as a link through the same temporary-sibling replacement,
+/// so an existing target is never damaged by a cancelled or failed copy.
+#[cfg(unix)]
+fn copy_symlink(src_path: &Path, dst_path: &Path) -> Result<u64> {
+    let target = std::fs::read_link(src_path)
+        .map_err(|e| TransferError::Io(format!("Failed to read link {:?}: {}", src_path, e)))?;
+    if let Some(parent) = dst_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temp_path = partial_path(dst_path);
+    std::os::unix::fs::symlink(&target, &temp_path)
+        .map_err(|e| TransferError::Io(format!("Failed to create link {:?}: {}", temp_path, e)))?;
+    if let Err(e) = finalize_partial_file(&temp_path, dst_path) {
+        cleanup_cancelled_file(&temp_path);
+        return Err(e);
+    }
+    Ok(0)
+}
+
 /// Replaces the destination with the completed temporary file, retrying once if the
 /// existing destination is read-only.
+#[cfg(windows)]
 fn finalize_partial_file(temp_path: &Path, dst_path: &Path) -> Result<()> {
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Storage::FileSystem::{
@@ -344,7 +375,23 @@ fn finalize_partial_file(temp_path: &Path, dst_path: &Path) -> Result<()> {
     }
 }
 
-/// Reliably deletes a cancelled file (with backoff & Win32 DeleteFileW).
+/// Replaces the destination atomically; the rename is only durable once the directory
+/// entry itself is on disk, so the parent directory is fsynced afterwards.
+#[cfg(unix)]
+fn finalize_partial_file(temp_path: &Path, dst_path: &Path) -> Result<()> {
+    std::fs::rename(temp_path, dst_path).map_err(|e| TransferError::Io(format!(
+        "Failed to finalize copy over {:?}: {}", dst_path, e
+    )))?;
+    if let Some(parent) = dst_path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            // Some file systems cannot sync a directory; the rename itself already happened.
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Reliably deletes a cancelled file (with backoff).
 pub fn cleanup_cancelled_file(dst_path: &Path) -> bool {
     let clean_path = crate::util::sanitize_path(dst_path);
     if !clean_path.exists() {
@@ -357,11 +404,14 @@ pub fn cleanup_cancelled_file(dst_path: &Path) -> bool {
             deleted = true;
             break;
         }
-        let wide = Win32FileHandle::to_wide_path(&clean_path);
-        unsafe {
-            if windows::Win32::Storage::FileSystem::DeleteFileW(windows::core::PCWSTR(wide.as_ptr())).is_ok() {
-                deleted = true;
-                break;
+        #[cfg(windows)]
+        {
+            let wide = Win32FileHandle::to_wide_path(&clean_path);
+            unsafe {
+                if windows::Win32::Storage::FileSystem::DeleteFileW(windows::core::PCWSTR(wide.as_ptr())).is_ok() {
+                    deleted = true;
+                    break;
+                }
             }
         }
         if !clean_path.exists() {
@@ -398,22 +448,34 @@ pub fn cleanup_cancelled_empty_parents(dst_path: &Path, stop_dir: Option<&Path>)
     while let Some(dir) = current {
         // If a specific destination stop directory was specified, stop at it
         if let Some(ref stop) = clean_stop {
+            #[cfg(windows)]
             if dir == stop || dir.to_string_lossy().eq_ignore_ascii_case(&stop.to_string_lossy()) {
+                break;
+            }
+            #[cfg(unix)]
+            if dir == stop {
                 break;
             }
         }
 
-        let dir_str = dir.to_string_lossy().to_lowercase();
         // Stop condition: root drive, Desktop, Downloads, Documents, etc.
-        if dir_str.ends_with(r"\desktop")
-            || dir_str.ends_with(r"\downloads")
-            || dir_str.ends_with(r"\documents")
-            || dir_str.ends_with(r"\pictures")
-            || dir_str.ends_with(r"\videos")
-            || dir_str.ends_with(r"\music")
-            || dir.parent().is_none() // e.g. "C:\"
-            || dir.parent().unwrap().parent().is_none() // e.g. "C:\Users"
+        #[cfg(windows)]
         {
+            let dir_str = dir.to_string_lossy().to_lowercase();
+            if dir_str.ends_with(r"\desktop")
+                || dir_str.ends_with(r"\downloads")
+                || dir_str.ends_with(r"\documents")
+                || dir_str.ends_with(r"\pictures")
+                || dir_str.ends_with(r"\videos")
+                || dir_str.ends_with(r"\music")
+                || dir.parent().is_none() // e.g. "C:\"
+                || dir.parent().unwrap().parent().is_none() // e.g. "C:\Users"
+            {
+                break;
+            }
+        }
+        #[cfg(unix)]
+        if dir.parent().is_none() {
             break;
         }
 
@@ -426,11 +488,14 @@ pub fn cleanup_cancelled_empty_parents(dst_path: &Path, stop_dir: Option<&Path>)
                         dir_removed = true;
                         break;
                     }
-                    let wide = Win32FileHandle::to_wide_path(dir);
-                    unsafe {
-                        if windows::Win32::Storage::FileSystem::RemoveDirectoryW(windows::core::PCWSTR(wide.as_ptr())).is_ok() {
-                            dir_removed = true;
-                            break;
+                    #[cfg(windows)]
+                    {
+                        let wide = Win32FileHandle::to_wide_path(dir);
+                        unsafe {
+                            if windows::Win32::Storage::FileSystem::RemoveDirectoryW(windows::core::PCWSTR(wide.as_ptr())).is_ok() {
+                                dir_removed = true;
+                                break;
+                            }
                         }
                     }
                 } else {

@@ -3,6 +3,11 @@ use crate::conflict::policy::{ConflictPolicy, ConflictResolutionAction};
 
 pub struct ConflictResolver;
 
+/// Also by a link that leads nowhere: replacing it without asking would lose it.
+fn is_taken(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 impl ConflictResolver {
     /// Resolves target file conflict based on the given policy.
     pub fn resolve(
@@ -10,7 +15,7 @@ impl ConflictResolver {
         dst_path: &Path,
         policy: ConflictPolicy,
     ) -> ConflictResolutionAction {
-        if !dst_path.exists() {
+        if !is_taken(dst_path) {
             return ConflictResolutionAction::ProceedOverwrite;
         }
 
@@ -95,7 +100,7 @@ impl ConflictResolver {
                 _ => format!("{} ({})", stem, counter),
             };
             let candidate = parent.join(new_filename);
-            if !candidate.exists() {
+            if !is_taken(&candidate) {
                 return candidate;
             }
             counter += 1;

@@ -904,6 +904,7 @@ fn test_copier_pause_then_cancel_preserves_existing_target_file() {
 }
 
 #[test]
+#[cfg(windows)]
 fn test_to_wide_path_unc_and_local() {
     use deepnode_core::io::win32_file::Win32FileHandle;
     use std::path::Path;
@@ -1107,6 +1108,7 @@ async fn test_overwrite_readonly_target_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(windows)]
 async fn test_timestamps_preserved_when_ads_written() {
     use deepnode_core::engine::config::TransferConfig;
     use deepnode_core::engine::coordinator::TransferCoordinator;
@@ -1688,6 +1690,7 @@ fn test_conflict_policies_with_unaligned_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(windows)]
 async fn test_move_mode_unaligned_file_with_metadata_verification() {
     use deepnode_core::engine::config::{TransferConfig, TransferMode, VerifyMode};
     use deepnode_core::engine::coordinator::TransferCoordinator;
@@ -1757,6 +1760,7 @@ async fn test_move_mode_unaligned_file_with_metadata_verification() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(windows)]
 async fn test_ads_alternate_data_streams_multi_payload_unaligned() {
     use deepnode_core::engine::config::TransferConfig;
     use deepnode_core::engine::coordinator::TransferCoordinator;
@@ -1830,6 +1834,7 @@ async fn test_ads_alternate_data_streams_multi_payload_unaligned() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(windows)]
 async fn test_vss_locked_file_clean_error_reporting_and_isolation() {
     use deepnode_core::engine::config::TransferConfig;
     use deepnode_core::engine::coordinator::TransferCoordinator;
@@ -2062,6 +2067,7 @@ async fn test_unanswered_conflict_waits_for_the_user() {
 }
 
 #[test]
+#[cfg(windows)]
 fn test_move_inside_a_volume_renames_the_file() {
     use deepnode_core::engine::config::{TransferConfig, TransferMode};
     use deepnode_core::io::win32_file::Win32FileHandle;
@@ -2092,6 +2098,7 @@ fn test_move_inside_a_volume_renames_the_file() {
 }
 
 #[test]
+#[cfg(windows)]
 fn test_named_stream_support_is_detected() {
     let dir = tempdir().unwrap();
     // The temp directory lives on NTFS.

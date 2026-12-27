@@ -1,12 +1,19 @@
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, warn};
+use tracing::info;
+#[cfg(windows)]
+use tracing::{error, warn};
+#[cfg(windows)]
 use windows::core::{w, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+#[cfg(windows)]
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+#[cfg(windows)]
 use windows::Win32::System::Shutdown::{ExitWindowsEx, EWX_FORCEIFHUNG, EWX_SHUTDOWN, SHUTDOWN_REASON};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -22,6 +29,7 @@ pub enum OnFinishAction {
 
 pub struct OnFinishExecutor;
 
+#[cfg(windows)]
 fn enable_shutdown_privilege() -> Result<(), String> {
     unsafe {
         let mut token: HANDLE = HANDLE::default();
@@ -60,6 +68,7 @@ fn enable_shutdown_privilege() -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
 impl OnFinishExecutor {
     /// Executes the configured post-transfer system action.
     pub fn execute(action: OnFinishAction) -> Result<(), String> {
@@ -136,4 +145,74 @@ impl OnFinishExecutor {
             }
         }
     }
+}
+
+/// Runs a program directly with arguments, never through a shell: paths and text
+/// must never become part of an interpreted command line.
+#[cfg(unix)]
+fn run_command(program: &str, args: &[&str]) -> Result<(), String> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{program} başlatılamadı: {}", e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} başarısız oldu: {}", status))
+    }
+}
+
+#[cfg(unix)]
+impl OnFinishExecutor {
+    /// Executes the configured post-transfer system action.
+    pub fn execute(action: OnFinishAction) -> Result<(), String> {
+        if action == OnFinishAction::DoNothing {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        match action {
+            OnFinishAction::DoNothing => Ok(()),
+            OnFinishAction::Shutdown => {
+                info!("Executing system shutdown...");
+                run_command("systemctl", &["poweroff"])
+            }
+            OnFinishAction::Sleep => {
+                info!("Entering sleep mode...");
+                run_command("systemctl", &["suspend"])
+            }
+            OnFinishAction::Hibernate => {
+                info!("Entering hibernation...");
+                run_command("systemctl", &["hibernate"])
+            }
+            OnFinishAction::CloseApp => {
+                info!("Closing DeepNode Copy application...");
+                std::process::exit(0);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        match action {
+            OnFinishAction::DoNothing => Ok(()),
+            OnFinishAction::Shutdown => {
+                info!("Executing system shutdown...");
+                run_command("osascript", &["-e", "tell application \"System Events\" to shut down"])
+            }
+            // macOS has no separate hibernate trigger for an app; sleep is the safe one.
+            OnFinishAction::Sleep | OnFinishAction::Hibernate => {
+                info!("Entering sleep mode...");
+                run_command("pmset", &["sleepnow"])
+            }
+            OnFinishAction::CloseApp => {
+                info!("Closing DeepNode Copy application...");
+                std::process::exit(0);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = action;
+            Err("Bu platformda bitiş eylemi desteklenmiyor".to_string())
+        }
+    }
+
+    /// Unix desktops play their own notification sounds; nothing to do here.
+    pub fn play_completion_sound(_has_errors: bool) {}
 }

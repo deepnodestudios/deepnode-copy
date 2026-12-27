@@ -1,11 +1,15 @@
 use std::path::Path;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetVolumeInformationW,
     GetVolumePathNameW, WIN32_FIND_STREAM_DATA,
 };
 use crate::error::Result;
+#[cfg(windows)]
 use crate::io::win32_file::Win32FileHandle;
 
 pub struct StreamInfo {
@@ -15,6 +19,7 @@ pub struct StreamInfo {
 
 pub struct AdsManager;
 
+#[cfg(windows)]
 impl AdsManager {
     /// Enumerates all alternate data streams on an NTFS file.
     pub fn list_streams(path: &Path) -> Vec<StreamInfo> {
@@ -112,6 +117,52 @@ impl AdsManager {
                 .map_err(|e| crate::error::TransferError::Io(format!(
                     "Failed to copy stream data to {}: {}", dst_stream_path, e
                 )))?;
+        }
+        Ok(())
+    }
+}
+
+/// On unix the counterpart of an alternate data stream is an extended attribute. Linux keeps
+/// those of the user in the `user.` namespace, the others belong to the system; macOS has no
+/// namespaces.
+#[cfg(unix)]
+impl AdsManager {
+    /// Enumerates the user extended attributes of a file. Links have none of their own.
+    pub fn list_streams(path: &Path) -> Vec<StreamInfo> {
+        let mut streams = Vec::new();
+        if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return streams;
+        }
+        let Ok(names) = xattr::list(path) else { return streams };
+        for name in names {
+            let name = name.to_string_lossy().into_owned();
+            if cfg!(target_os = "linux") && !name.starts_with("user.") {
+                continue;
+            }
+            let size = xattr::get(path, &name).ok().flatten().map_or(0, |v| v.len() as i64);
+            streams.push(StreamInfo { name, size });
+        }
+        streams
+    }
+
+    /// Whether the file system holding `path` can store user extended attributes.
+    pub fn supports_named_streams(path: &Path) -> bool {
+        xattr::list(path).is_ok()
+    }
+
+    /// Copies the user extended attributes from source file to destination file.
+    pub fn copy_alternate_streams(src: &Path, dst: &Path) -> Result<()> {
+        for stream in Self::list_streams(src) {
+            let Ok(Some(value)) = xattr::get(src, &stream.name) else { continue };
+            match xattr::set(dst, &stream.name, &value) {
+                Ok(()) => {}
+                // A file system that cannot store the attribute loses it, exactly as
+                // Explorer loses the download mark on a FAT stick.
+                Err(e) if e.raw_os_error().is_some_and(|c| c == libc::ENOTSUP || c == libc::EOPNOTSUPP) => continue,
+                Err(e) => return Err(crate::error::TransferError::Io(format!(
+                    "Failed to copy attribute {} to {:?}: {}", stream.name, dst, e
+                ))),
+            }
         }
         Ok(())
     }

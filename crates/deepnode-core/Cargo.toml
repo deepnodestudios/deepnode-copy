@@ -21,8 +21,14 @@ md-5 = { workspace = true }
 hex = { workspace = true }
 crossbeam-channel = { workspace = true }
 parking_lot = { workspace = true }
-windows = { workspace = true }
 walkdir = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+xattr = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

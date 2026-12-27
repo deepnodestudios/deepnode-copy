@@ -166,6 +166,10 @@ pub fn resolve_star_path(path: &Path) -> StarPathResolution {
 /// Checks if a path string contains reserved Windows device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9)
 /// or dangerous device namespaces (\\.\, \\?\GLOBALROOT).
 pub fn is_reserved_or_device_path(path_str: &str) -> bool {
+    // These are Windows rules; elsewhere CON is a file name and '\' an ordinary character.
+    if !cfg!(windows) {
+        return false;
+    }
     let clean = clean_path_str(path_str);
     if clean.is_empty() {
         return false;
@@ -220,6 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn test_is_reserved_or_device_path() {
         assert!(is_reserved_or_device_path("CON"));
         assert!(is_reserved_or_device_path("con"));
@@ -236,6 +241,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn test_validate_filesystem_path() {
         assert!(validate_filesystem_path("").is_err());
         assert!(validate_filesystem_path("   ").is_err());
@@ -249,6 +255,23 @@ mod tests {
 
         let valid_unc = validate_filesystem_path(r"\\server\share\file.txt").expect("should be valid");
         assert_eq!(valid_unc, PathBuf::from(r"\\server\share\file.txt"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_names_have_no_reserved_words() {
+        assert!(!is_reserved_or_device_path("CON"));
+        assert!(!is_reserved_or_device_path("/data/NUL.txt"));
+        assert_eq!(
+            validate_filesystem_path("/data/CON").unwrap(),
+            PathBuf::from("/data/CON")
+        );
+        // A backslash is an ordinary character of a unix file name.
+        assert_eq!(
+            validate_filesystem_path(r"/data/a\b.txt").unwrap(),
+            PathBuf::from(r"/data/a\b.txt")
+        );
+        assert!(validate_filesystem_path("/data/a\0b").is_err());
     }
 
     #[test]

@@ -1,17 +1,23 @@
 use std::path::Path;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::HLOCAL;
+#[cfg(windows)]
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
+#[cfg(windows)]
 use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use crate::error::Result;
+#[cfg(windows)]
 use crate::io::win32_file::Win32FileHandle;
 
 pub struct SecurityAcl;
 
+#[cfg(windows)]
 impl SecurityAcl {
     /// Copies discretionary access control lists (DACL) from source file to destination.
     pub fn copy_dacl(src: &Path, dst: &Path) -> Result<()> {
@@ -64,6 +70,15 @@ impl SecurityAcl {
             }
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl SecurityAcl {
+    /// Unix permission bits travel with the attributes; POSIX ACLs have no portable
+    /// counterpart here, so there is nothing to copy.
+    pub fn copy_dacl(_src: &Path, _dst: &Path) -> Result<()> {
         Ok(())
     }
 }
