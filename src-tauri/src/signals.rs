@@ -21,6 +21,7 @@ fn name_of(medium: &Medium) -> String {
 }
 
 /// Whether a job on these disks would have to wait for a transfer that runs now.
+#[cfg_attr(unix, allow(dead_code))]
 pub fn has_to_wait(needed: &[Medium]) -> bool {
     let raised = |medium: &Medium| is_raised(&name_of(medium));
     is_raised(TRANSFER_ACTIVE)

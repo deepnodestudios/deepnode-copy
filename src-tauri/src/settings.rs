@@ -85,6 +85,7 @@ impl Default for Settings {
 }
 
 impl Settings {
+    #[cfg_attr(unix, allow(dead_code))]
     pub fn preselected(&self) -> Choice {
         self.last_choice.filter(|_| self.remember).unwrap_or(Choice::DeepnodeCopy)
     }
@@ -168,6 +169,7 @@ pub fn update(path: &Path, change: impl FnOnce(&mut Settings)) -> std::io::Resul
 
 impl Settings {
     /// Takes on what an older version kept in the browser storage. What was chosen since then wins.
+    #[cfg_attr(unix, allow(dead_code))]
     pub fn carry_over(
         &mut self,
         language: String,

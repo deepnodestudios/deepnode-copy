@@ -182,6 +182,7 @@ find "$APPDIR" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 OUTPUT_APPIMAGE="$OUTPUT_DIR/DeepNode_Copy-${VERSION}-${APPIMAGE_ARCH}.AppImage"
 # --no-appstream avoids requiring AppStream XML and prevents any network checks.
-ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL_BIN" --no-appstream "$APPDIR" "$OUTPUT_APPIMAGE"
+# It gives mksquashfs a time of its own, which refuses to have two.
+env -u SOURCE_DATE_EPOCH ARCH="$APPIMAGE_ARCH" "$APPIMAGETOOL_BIN" --no-appstream "$APPDIR" "$OUTPUT_APPIMAGE"
 
 printf 'Built %s\n' "$OUTPUT_APPIMAGE"

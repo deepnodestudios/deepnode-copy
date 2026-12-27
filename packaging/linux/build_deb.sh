@@ -185,7 +185,7 @@ else
 fi
 
 # The window library loads these by name while it runs, so dpkg-shlibdeps cannot see them.
-DEPENDS="libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, xdg-utils"
+DEPENDS="libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, xdg-utils"
 if [[ -n "$SHLIB_DEPENDS" ]]; then
   DEPENDS="${SHLIB_DEPENDS}, ${DEPENDS}"
 fi

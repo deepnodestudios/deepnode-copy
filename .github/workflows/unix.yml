@@ -38,7 +38,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox picom imagemagick x11-utils xdotool libxkbcommon-x11-0 fonts-noto-core
+          sudo apt-get install -yq pkg-config libfontconfig1-dev xvfb openbox picom zenity imagemagick x11-utils xdotool libxkbcommon-x11-0 fonts-noto-core
       - run: cargo test -p deepnode-gui
         continue-on-error: true # the pictures are wanted all the same
       - run: cargo build -p deepnode-gui
@@ -71,6 +71,18 @@ jobs:
           sleep 25; shot 4-after
           for i in $(seq 60); do tail -5 ~/.local/share/deepnode-copy/engine.log ~/Library/Application\ Support/DeepNode\ Copy/engine.log 2>/dev/null | grep -q "Ok((1, 1," && break; sleep 2; done
           shot 5-done
+          if [ "$RUNNER_OS" = Linux ]; then
+            click() { xdotool mousemove "$1" "$2" click 1; sleep 2; }
+            click 422 123; shot 6-settings
+            click 328 123; shot 7-history
+            click 200 123; click 268 174; shot 8-new
+            click 1041 240; sleep 3; shot 9-browse; xwininfo -root -tree | grep -E '"[A-Za-z].*[0-9]{3}x' | head -8
+            xdotool key Escape; sleep 1
+            # The same folder again: every file exists already, so the program has to ask.
+            (cd work && "$app" copy source target); sleep 3; shot 10-question
+            click 1116 123; shot 11-small
+            sleep 1; pkill deepnode-gui; sleep 2; pgrep -fl deepnode-gui || echo "ENDED"
+          fi
           pgrep -fl deepnode-gui || echo "the program has ended"
           diff -r work/source work/target/source && cmp work/big.bin work/target/big.bin && echo "ALL FILES ARRIVED"
           if [ "$RUNNER_OS" = Linux ]; then log=~/.local/share/deepnode-copy; else log=~/Library/Application\ Support/DeepNode\ Copy; fi
@@ -116,6 +128,8 @@ jobs:
           openbox & sleep 1; picom --backend xrender & sleep 1
           deepnode-copy /usr/share/doc/bash & sleep 6; import -window root dist/installed.png
           pgrep -fl deepnode-copy && echo "INSTALLED PROGRAM RUNS"; pkill deepnode-copy || true
+          chmod +x dist/*.AppImage; dist/*.AppImage /usr/share/doc/bash & sleep 8; import -window root dist/appimage.png
+          pgrep -fl deepnode-copy && echo "APPIMAGE PROGRAM RUNS"; pkill deepnode-copy || true
           sudo apt-get remove -yq deepnode-copy; command -v deepnode-copy || echo "REMOVED"
       - name: macOS package
         if: runner.os == 'macOS'
